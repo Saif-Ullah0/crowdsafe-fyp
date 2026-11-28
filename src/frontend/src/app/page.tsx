@@ -540,7 +540,7 @@ export default function Dashboard() {
           <div className="h-44 flex flex-col shrink-0 bg-[#0D1015]">
             <div className="px-4 py-1.5 border-b border-[#1F242D] bg-[#101318] flex items-center justify-between text-[11px] font-mono">
               <span className="text-[#C5CBD3] font-semibold">ZONE TELEMETRY LEDGER</span>
-              <span className="text-[#7D8590]">FRUIN LOS LIMIT: 4.5 P/M2</span>
+              <span className="text-[#7D8590]">OPERATIONAL LIMIT: 4.5 P/M2</span>
             </div>
 
             <div className="overflow-y-auto flex-1">
