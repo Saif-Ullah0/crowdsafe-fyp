@@ -540,6 +540,251 @@ def test_projector_show_video_cli_and_toggle():
     assert app_video_cli.show_video is True
 
 
+def _make_synthetic_camera_folder(
+    root: Path,
+    name: str,
+    cam_size: tuple,
+    floor_dst_pts: list,
+    bgr_color: tuple,
+    person_boxes: list,
+    num_frames: int = 1
+) -> Path:
+    """Helper creating a synthetic calibrated camera folder with frames and VIA annotations."""
+    import cv2
+
+    cam_dir = root / name
+    cam_dir.mkdir(parents=True, exist_ok=True)
+    cam_h, cam_w = cam_size
+
+    proj = PlanarProjector(
+        camera_shape=(cam_h, cam_w),
+        floor_shape=(1000, 1000),
+        metadata={"series_name": name}
+    )
+    src_pts = [(0.0, 0.0), (float(cam_w), 0.0), (float(cam_w), float(cam_h)), (0.0, float(cam_h))]
+    assert proj.compute_from_points(src_pts, floor_dst_pts)
+    proj.save_calibration(cam_dir / "calibration.json")
+
+    for i in range(1, num_frames + 1):
+        img = np.full((cam_h, cam_w, 3), bgr_color, dtype=np.uint8)
+        cv2.imwrite(str(cam_dir / f"{i:03d}.png"), img)
+        regions = [
+            {
+                "shape_attributes": {
+                    "name": "rect",
+                    "x": bx,
+                    "y": by,
+                    "width": bw,
+                    "height": bh,
+                }
+            }
+            for (bx, by, bw, bh) in person_boxes
+        ]
+        ann = {f"{i:03d}.png": {"filename": f"{i:03d}.png", "regions": regions}}
+        with open(cam_dir / f"{i:03d}.json", "w", encoding="utf-8") as f:
+            json.dump(ann, f)
+
+    return cam_dir
+
+
+def test_multi_source_cli_parsing_and_resolution():
+    """Verify multi-folder CLI arguments parse cleanly in both calibrate.py and projector_app.py."""
+    from unittest.mock import patch
+    import calibrate
+    import projector_app
+
+    # 1. Token splitting (space + comma + deduplication)
+    assert calibrate.split_multi_arg_tokens(["40", "70,73", "79", "70"]) == ["40", "70", "73", "79", "70"]
+    paths = calibrate.resolve_multi_targets(series_args=["40,70", "73", "79", "40"])
+    names = [p.name for p in paths]
+    assert names == ["40", "70", "73", "79"]
+
+    # 2. ProjectorApp CLI parser supports --series 40 70 73 79 and --sources dir1 dir2 ...
+    with patch.object(sys, "argv", ["projector_app.py", "--series", "40", "70", "73", "79"]):
+        args_series = projector_app.parse_args()
+        assert args_series.series == ["40", "70", "73", "79"]
+
+    with patch.object(sys, "argv", ["projector_app.py", "--sources", "DataSet/40", "DataSet/70", "DataSet/73", "DataSet/79"]):
+        args_sources = projector_app.parse_args()
+        assert args_sources.sources == ["DataSet/40", "DataSet/70", "DataSet/73", "DataSet/79"]
+
+    # 3. Calibrate CLI parser supports multiple folders & single-folder backward compatibility
+    with patch.object(sys, "argv", ["calibrate.py", "--sources", "40", "70", "73", "79"]):
+        cal_args = calibrate.parse_args()
+        assert cal_args.sources == ["40", "70", "73", "79"]
+
+    # 4. CanvaFigmaCalibrationStudio accepts explicit multi-folder source_dirs list
+    floor_dummy = np.full((1000, 1000, 3), 200, dtype=np.uint8)
+    s40 = REPO_ROOT / "DataSet" / "40"
+    s70 = REPO_ROOT / "DataSet" / "70"
+    s79 = REPO_ROOT / "DataSet" / "79"
+    if s40.is_dir() and s70.is_dir() and s79.is_dir():
+        studio = calibrate.CanvaFigmaCalibrationStudio(floor_image=floor_dummy, source_dirs=[s40, s70, s79])
+        assert [t.name for t in studio.targets] == ["40", "70", "79"]
+
+
+def test_multi_folder_projector_initialization_and_heterogeneous_calibrations():
+    """Verify ProjectorApp loads 4 dataset folders simultaneously with independent calibrations."""
+    from projector_app import ProjectorApp
+
+    series_dirs = [REPO_ROOT / "DataSet" / name for name in ["40", "43_44_45", "70", "79"]]
+    if not all(p.is_dir() for p in series_dirs):
+        pytest.skip("Required calibrated dataset folders not present")
+
+    app = ProjectorApp(source_dirs=series_dirs, headless=True, theme="dark")
+    assert app.multi_cam_mode is True
+    assert len(app.streams) == 4
+    assert [st.name for st in app.streams] == ["40", "43_44_45", "70", "79"]
+    for st in app.streams:
+        assert st.is_calibrated_file is True
+        assert st.H_disp is not None
+        assert st.disp_quad is not None and st.disp_quad.shape == (4, 2)
+
+
+def test_multi_folder_simultaneous_dot_and_video_projection():
+    """Verify 4 calibrated folders project uniform dots and warped videos simultaneously onto Window 1 & Window 2."""
+    from projector_app import ProjectorApp
+    import cv2
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        # 4 distinct quadrants on a 1000x1000 floor plan, each camera 200x200 with a person centered at feet=(100, 100)
+        configs = [
+            ("cam_nw", [(100, 100), (350, 100), (350, 350), (100, 350)], (200, 40, 40)),   # centroid floor=(225, 225)
+            ("cam_ne", [(650, 100), (900, 100), (900, 350), (650, 350)], (40, 200, 40)),   # centroid floor=(775, 225)
+            ("cam_sw", [(100, 650), (350, 650), (350, 900), (100, 900)], (40, 40, 200)),   # centroid floor=(225, 775)
+            ("cam_se", [(650, 650), (900, 650), (900, 900), (650, 900)], (200, 200, 40)),  # centroid floor=(775, 775)
+        ]
+        cam_dirs = [
+            _make_synthetic_camera_folder(
+                tmp_path, name, (200, 200), dst, color, person_boxes=[(90, 60, 20, 40)]
+            )
+            for name, dst, color in configs
+        ]
+
+        app = ProjectorApp(source_dirs=cam_dirs, headless=True, theme="dark", show_video=False)
+        assert app.multi_cam_mode is True
+        streams_data = app._step_streams()
+        canvas_dots = app.render_floor_projection_with_dots(frame_idx=1, streams_data=streams_data)
+
+        # Verify all 4 calibrated dot centers appear simultaneously on the 680x680 floor canvas (red core [0, 0, 255])
+        expected_disp_centers = [
+            (int(225 * 0.68), int(225 * 0.68)),
+            (int(775 * 0.68), int(225 * 0.68)),
+            (int(225 * 0.68), int(775 * 0.68)),
+            (int(775 * 0.68), int(775 * 0.68)),
+        ]
+        for (cx, cy) in expected_disp_centers:
+            patch = canvas_dots[cy - 3:cy + 4, cx - 3:cx + 4]
+            # Uniform bright red dot core (BGR: R >= 220, B <= 40)
+            has_red_core = np.any((patch[:, :, 2] >= 220) & (patch[:, :, 0] <= 40))
+            assert has_red_core, f"Missing projected dot around ({cx}, {cy}) for multi-folder stream"
+
+        # Enable show_video and ensure all 4 camera quads blend simultaneously while center map remains untouched
+        canvas_no_vid = canvas_dots.copy()
+        app.toggle_video_overlay()
+        canvas_with_vid = app.render_floor_projection_with_dots(frame_idx=1, streams_data=streams_data)
+        assert not np.array_equal(canvas_no_vid, canvas_with_vid)
+        # Center gap between all 4 quads (~340, 340) is outside every FOV quad so must match base map
+        assert np.array_equal(canvas_no_vid[340:345, 340:345], canvas_with_vid[340:345, 340:345])
+
+        # Verify Window 1 overlay ('o') + dots ('d') across all 4 streams
+        w1_clear = app.render_floor_no_projection(1, streams_data=streams_data)
+        app.toggle_overlay()
+        app.win1_show_dots = True
+        w1_multi = app.render_floor_no_projection(1, streams_data=streams_data)
+        assert not np.array_equal(w1_clear, w1_multi)
+
+
+def test_multi_camera_window3_grid_click_and_recalibration():
+    """Verify Window 3 renders a clickable 2x2 grid for 4 folders, supports focus & per-stream calibration reload."""
+    from projector_app import ProjectorApp
+    import cv2
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        cam_dirs = [
+            _make_synthetic_camera_folder(
+                tmp_path, f"folder_{i}", (240, 320),
+                [(100, 100), (400, 100), (400, 400), (100, 400)],
+                (50 * i, 100, 150), [(50, 50, 20, 40)]
+            )
+            for i in range(4)
+        ]
+
+        app = ProjectorApp(source_dirs=cam_dirs, headless=True)
+        streams_data = app._step_streams()
+        grid_img = app.render_camera_grid(streams_data, fps=20.0)
+
+        assert grid_img.ndim == 3
+        assert len(app.win3_tile_rects) == 4
+        assert app.active_stream_idx == 0
+
+        # Simulate mouse click inside tile #3 (index 2: folder_2)
+        idx2, x1, y1, x2, y2 = app.win3_tile_rects[2]
+        assert idx2 == 2
+        app._on_cam_mouse_event(cv2.EVENT_LBUTTONDOWN, (x1 + x2) // 2, (y1 + y2) // 2, 0, "win3")
+        assert app.active_stream_idx == 2
+        assert app.source_dir.name == "folder_2"
+
+        # Cycle focus via switch_camera_series without unloading any of the 4 streams
+        app.switch_camera_series(1)
+        assert len(app.streams) == 4
+        assert app.active_stream_idx == 3
+
+        # Toggle Window 3 layout from grid to expanded single camera and back
+        app.toggle_win3_grid()
+        assert app.win3_grid_mode is False
+        single_img = app.render_camera_grid(streams_data, fps=20.0)
+        assert app.win3_tile_rects == []
+        assert single_img.shape[:2] == (240, 320)
+
+        app.toggle_win3_grid()
+        assert app.win3_grid_mode is True
+
+        # Modify calibration.json for stream 1 only and reload without affecting streams 0, 2, 3
+        h0_before = app.streams[0].H_disp.copy()
+        h1_before = app.streams[1].H_disp.copy()
+        new_proj = PlanarProjector(camera_shape=(240, 320), floor_shape=(1000, 1000))
+        new_proj.compute_from_points(
+            [(0.0, 0.0), (320.0, 0.0), (320.0, 240.0), (0.0, 240.0)],
+            [(500.0, 500.0), (900.0, 500.0), (900.0, 900.0), (500.0, 900.0)]
+        )
+        new_proj.save_calibration(app.streams[1].calib_path)
+        assert app.reload_stream_calibration(1) is True
+        assert not np.array_equal(app.streams[1].H_disp, h1_before)
+        assert np.array_equal(app.streams[0].H_disp, h0_before)
+
+
+def test_multi_folder_mismatched_frame_counts_loop_independently():
+    """Verify multi-folder streams with different frame lengths loop independently without IndexError."""
+    from projector_app import ProjectorApp
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        d_short = _make_synthetic_camera_folder(
+            tmp_path, "short_cam", (120, 160),
+            [(100, 100), (300, 100), (300, 300), (100, 300)],
+            (80, 80, 80), [(40, 40, 10, 20)], num_frames=2
+        )
+        d_long = _make_synthetic_camera_folder(
+            tmp_path, "long_cam", (120, 160),
+            [(500, 500), (700, 500), (700, 700), (500, 700)],
+            (120, 120, 120), [(60, 40, 10, 20)], num_frames=5
+        )
+
+        app = ProjectorApp(source_dirs=[d_short, d_long], headless=True)
+        short_indices = []
+        long_indices = []
+        for _ in range(7):
+            data = app._step_streams()
+            short_indices.append(data[0][3])
+            long_indices.append(data[1][3])
+
+        assert short_indices == [1, 2, 1, 2, 1, 2, 1]
+        assert long_indices == [1, 2, 3, 4, 5, 1, 2]
+
+
 
 
 

@@ -17,7 +17,7 @@ import glob
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple, Optional, Dict, Any, Sequence
 import numpy as np
 import cv2
 
@@ -153,6 +153,78 @@ def resolve_universal_targets(source_or_series: Optional[str] = None) -> Tuple[L
         return resolve_universal_targets(str(fallback_dir))
 
     raise ValueError(f"Could not resolve any valid image or folder from: {source_or_series}")
+
+
+def split_multi_arg_tokens(items: Optional[Sequence[str]]) -> List[str]:
+    """Splits CLI list arguments while preserving paths that exist literally and supporting comma lists."""
+    if not items:
+        return []
+    tokens: List[str] = []
+    for raw in items:
+        s = str(raw).strip()
+        if not s:
+            continue
+        if Path(s).exists() or "," not in s:
+            tokens.append(s)
+        else:
+            for part in s.split(","):
+                part = part.strip()
+                if part:
+                    tokens.append(part)
+    return tokens
+
+
+def resolve_multi_targets(
+    series_args: Optional[Sequence[str]] = None,
+    source_args: Optional[Sequence[str]] = None
+) -> List[Path]:
+    """Resolves one or more CLI --series / --sources arguments into deduplicated absolute Paths."""
+    raw_tokens = split_multi_arg_tokens(series_args) + split_multi_arg_tokens(source_args)
+    if not raw_tokens:
+        raw_tokens = ["DataSet/40"]
+
+    resolved: List[Path] = []
+    seen = set()
+    for tok in raw_tokens:
+        p = resolve_series_path(tok)
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            resolved.append(p)
+    return resolved
+
+
+def resolve_explicit_targets(source_paths: Sequence[Path]) -> List[CalibrationTarget]:
+    """Resolves an explicit sequence of paths into deduplicated CalibrationTarget objects."""
+    targets: List[CalibrationTarget] = []
+    seen = set()
+    for raw_p in source_paths:
+        p = Path(raw_p).resolve()
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS:
+            cand = [CalibrationTarget(p)]
+        elif p.is_dir():
+            direct_imgs = find_images_in_dir(p)
+            if direct_imgs:
+                cand = [CalibrationTarget(p)]
+            else:
+                sub_dirs = [d for d in sorted(p.iterdir()) if d.is_dir() and find_images_in_dir(d)]
+                cand = [CalibrationTarget(d) for d in sub_dirs]
+        else:
+            # Allow series names passed directly into source_dirs
+            resolved_p = resolve_series_path(str(raw_p))
+            if resolved_p != p and resolved_p.exists():
+                cand = resolve_explicit_targets([resolved_p])
+            else:
+                cand = []
+
+        for t in cand:
+            if t.path not in seen:
+                seen.add(t.path)
+                targets.append(t)
+
+    if not targets:
+        raise ValueError(f"Could not resolve any valid images or folders from: {[str(x) for x in source_paths]}")
+    return targets
 
 
 def discover_all_series(source_path: Path) -> List[Path]:
@@ -388,15 +460,21 @@ class CanvaFigmaCalibrationStudio:
         self,
         floor_image: np.ndarray,
         source_dir: Optional[Path] = None,
+        source_dirs: Optional[Sequence[Path]] = None,
         series_list: Optional[List[Path]] = None,
         initial_series_name: Optional[str] = None
     ):
         self.floor_img_orig = floor_image
         self.floor_h, self.floor_w = self.floor_img_orig.shape[:2]
 
-        # Universal resolution of targets
-        raw_source = str(source_dir) if source_dir else "DataSet/40"
-        self.targets, self.current_target_idx = resolve_universal_targets(raw_source)
+        # Universal or explicit multi-folder resolution of targets
+        if source_dirs and len(source_dirs) > 1:
+            self.targets = resolve_explicit_targets(source_dirs)
+            self.current_target_idx = 0
+        else:
+            effective_src = source_dirs[0] if source_dirs else source_dir
+            raw_source = str(effective_src) if effective_src else "DataSet/40"
+            self.targets, self.current_target_idx = resolve_universal_targets(raw_source)
 
         if initial_series_name:
             for i, t in enumerate(self.targets):
@@ -1178,8 +1256,22 @@ CalibrationGUI = CanvaFigmaCalibrationStudio
 
 def parse_args():
     parser = argparse.ArgumentParser(description="CrowdSafe Canva/Figma-Style Universal Visual Calibration Studio")
-    parser.add_argument("--series", type=str, default=None, help="Camera series number, custom folder, or image file")
-    parser.add_argument("--source", type=str, default=None, help="Camera series folder, custom directory, or image path")
+    parser.add_argument(
+        "--series",
+        nargs="+",
+        type=str,
+        default=None,
+        help="One or more camera series numbers, custom folders, or image files (e.g. --series 40 70 73 79)"
+    )
+    parser.add_argument(
+        "--source",
+        "--sources",
+        dest="sources",
+        nargs="+",
+        type=str,
+        default=None,
+        help="One or more camera series folders, custom directories, or image paths"
+    )
     parser.add_argument("--floor-plan", type=str, default=str(DEFAULT_FLOOR_PLAN), help="Path to 2D floor plan image")
     parser.add_argument("--list", action="store_true", help="List all available camera targets")
     return parser.parse_args()
@@ -1192,7 +1284,7 @@ def main():
         list_available_series()
         return
 
-    target_input = args.series or args.source or "DataSet/40"
+    resolved_paths = resolve_multi_targets(series_args=args.series, source_args=args.sources)
 
     floor_plan_path = Path(args.floor_plan)
     if not floor_plan_path.is_file():
@@ -1203,10 +1295,16 @@ def main():
         print(f"[Studio] Error: Failed to load floor plan image: {floor_plan_path}")
         sys.exit(1)
 
-    studio = CanvaFigmaCalibrationStudio(
-        floor_image=floor_img,
-        source_dir=Path(target_input)
-    )
+    if len(resolved_paths) == 1:
+        studio = CanvaFigmaCalibrationStudio(
+            floor_image=floor_img,
+            source_dir=resolved_paths[0]
+        )
+    else:
+        studio = CanvaFigmaCalibrationStudio(
+            floor_image=floor_img,
+            source_dirs=resolved_paths
+        )
     studio.run()
 
 
