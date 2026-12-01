@@ -49,6 +49,7 @@ from calibrate import (
     resolve_universal_targets,
     resolve_multi_targets,
     find_images_in_dir,
+    find_existing_calibration_file,
 )
 
 
@@ -371,9 +372,7 @@ class ProjectorApp:
         """Initializes image index, calibration homography, and detection source for a single stream."""
         if src_path.is_file():
             image_files = [str(src_path)]
-            calib_file = custom_calib or (src_path.parent / f"{src_path.stem}_calibration.json")
-            if not calib_file.is_file():
-                calib_file = src_path.parent / "calibration.json"
+            default_calib = custom_calib or (src_path.parent / f"{src_path.stem}_calibration.json")
         else:
             image_files = sorted(
                 glob.glob(str(src_path / "*.jpg")) + glob.glob(str(src_path / "*.png")) +
@@ -381,9 +380,11 @@ class ProjectorApp:
             )
             if not image_files:
                 raise ValueError(f"No image files found in: {src_path}")
-            calib_file = custom_calib or (src_path / "calibration.json")
+            default_calib = custom_calib or (src_path / "calibration.json")
 
-        is_cal_file = calib_file.is_file()
+        discovered_calib = find_existing_calibration_file(src_path, custom_calib)
+        calib_file = discovered_calib if discovered_calib is not None else default_calib
+        is_cal_file = discovered_calib is not None
         if is_cal_file:
             print(f"[Projector] Loading calibration for [{src_path.name}] from: {calib_file}")
             projector = PlanarProjector.load_calibration(calib_file)
@@ -546,7 +547,8 @@ class ProjectorApp:
         gui = CalibrationGUI(
             floor_image=self.win1_floor_orig,
             source_dir=stream.source_dir,
-            initial_series_name=stream.name
+            initial_series_name=stream.name,
+            calibration_path=stream.calib_path if stream.is_calibrated_file else None
         )
         gui.run()
 

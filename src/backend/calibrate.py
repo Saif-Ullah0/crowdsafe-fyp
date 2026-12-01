@@ -14,6 +14,7 @@ import sys
 import os
 import argparse
 import glob
+import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,19 +38,100 @@ from config import DEFAULT_FLOOR_PLAN, REPO_ROOT, BASE_DIR
 from core.projection import PlanarProjector
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+_NON_CALIB_JSON_NAMES = {"metadata.json", "scenario_summary.json"}
+
+
+def _is_valid_calibration_json(json_path: Path) -> bool:
+    """Returns True if json_path contains calibration data (homography_matrix or 4 dst_points)."""
+    if not json_path.is_file():
+        return False
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return False
+        if data.get("homography_matrix") is not None:
+            return True
+        dst = data.get("dst_points")
+        return isinstance(dst, list) and len(dst) == 4
+    except Exception:
+        return False
+
+
+def find_existing_calibration_file(
+    target_path: Path,
+    custom_calib_path: Optional[Path] = None
+) -> Optional[Path]:
+    """
+    Discovers any previously saved calibration JSON file for a target folder or image.
+    Checks explicit custom path first, standard calibration.json next, then named/wildcard calibration files.
+    """
+    if custom_calib_path is not None:
+        cp = Path(custom_calib_path).resolve()
+        if _is_valid_calibration_json(cp):
+            return cp
+
+    p = Path(target_path).resolve()
+    if p.is_file():
+        candidates = [
+            p.parent / f"{p.stem}_calibration.json",
+            p.parent / "calibration.json",
+        ]
+        for cand in candidates:
+            if _is_valid_calibration_json(cand):
+                return cand
+        search_dir = p.parent
+        preferred_names = []
+    else:
+        search_dir = p
+        imgs = find_images_in_dir(search_dir) if search_dir.is_dir() else []
+        first_stem = imgs[0].stem if imgs else None
+        preferred_names = [
+            "calibration.json",
+            f"{search_dir.name}_calibration.json",
+            f"{first_stem}_calibration.json" if first_stem else None,
+            "calibrations.json",
+            "calib.json",
+        ]
+
+    if not search_dir.is_dir():
+        return None
+
+    checked = set()
+    for name in preferred_names:
+        if not name:
+            continue
+        cand = search_dir / name
+        checked.add(cand.resolve())
+        if _is_valid_calibration_json(cand):
+            return cand
+
+    # Scan other non-numeric .json files in folder, prioritizing *calib* filenames
+    all_jsons = sorted(
+        [j for j in search_dir.glob("*.json") if j.resolve() not in checked],
+        key=lambda j: (0 if "calib" in j.stem.lower() else 1, j.name.lower())
+    )
+    for j in all_jsons:
+        if j.name.lower() in _NON_CALIB_JSON_NAMES or j.stem.isdigit():
+            continue
+        if _is_valid_calibration_json(j):
+            return j
+
+    return None
 
 
 class CalibrationTarget:
     """Represents a calibration target: either a directory containing frames or a single image file."""
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, custom_calib_path: Optional[Path] = None):
         self.path = Path(path).resolve()
         self.is_file = self.path.is_file()
+        self.custom_calib_path = Path(custom_calib_path).resolve() if custom_calib_path else None
 
         if self.is_file:
             self.name = self.path.name
             self.image_path = self.path
             self.folder_path = self.path.parent
-            self.calib_path = self.path.parent / f"{self.path.stem}_calibration.json"
+            self.calib_path = self.custom_calib_path or (self.path.parent / f"{self.path.stem}_calibration.json")
             self.fallback_calib_path = self.path.parent / "calibration.json"
             self.frame_count = 1
         else:
@@ -62,17 +144,13 @@ class CalibrationTarget:
             if not imgs:
                 raise ValueError(f"No image files found in folder: {self.path}")
             self.image_path = imgs[0]
-            self.calib_path = self.path / "calibration.json"
+            self.calib_path = self.custom_calib_path or (self.path / "calibration.json")
             self.fallback_calib_path = self.calib_path
             self.frame_count = len(imgs)
 
     @property
     def existing_calib_file(self) -> Optional[Path]:
-        if self.calib_path.is_file():
-            return self.calib_path
-        if self.fallback_calib_path.is_file():
-            return self.fallback_calib_path
-        return None
+        return find_existing_calibration_file(self.path, self.custom_calib_path)
 
 
 def find_images_in_dir(d: Path) -> List[Path]:
@@ -462,10 +540,12 @@ class CanvaFigmaCalibrationStudio:
         source_dir: Optional[Path] = None,
         source_dirs: Optional[Sequence[Path]] = None,
         series_list: Optional[List[Path]] = None,
-        initial_series_name: Optional[str] = None
+        initial_series_name: Optional[str] = None,
+        calibration_path: Optional[Path] = None
     ):
         self.floor_img_orig = floor_image
         self.floor_h, self.floor_w = self.floor_img_orig.shape[:2]
+        self.custom_calib_path = Path(calibration_path).resolve() if calibration_path else None
 
         # Universal or explicit multi-folder resolution of targets
         if source_dirs and len(source_dirs) > 1:
@@ -482,7 +562,11 @@ class CanvaFigmaCalibrationStudio:
                     self.current_target_idx = i
                     break
 
+        if self.custom_calib_path is not None:
+            self.targets[self.current_target_idx].custom_calib_path = self.custom_calib_path
+
         self.active_target: CalibrationTarget = self.targets[self.current_target_idx]
+        self.loaded_calib_file: Optional[Path] = None
         self.target_name = self.active_target.name
         self.series_name = self.target_name
         self.output_path = self.active_target.calib_path
@@ -567,30 +651,70 @@ class CanvaFigmaCalibrationStudio:
         self._recompute_corner_homography()
         self.has_unsaved_changes = False
 
+    @staticmethod
+    def _are_full_frame_corners(src_pts: Sequence[Tuple[float, float]], cam_w: int, cam_h: int) -> bool:
+        """Checks whether src_pts match the 4 outer camera image corners [TL, TR, BR, BL]."""
+        if len(src_pts) != 4:
+            return False
+        expected = [(0.0, 0.0), (float(cam_w), 0.0), (float(cam_w), float(cam_h)), (0.0, float(cam_h))]
+        return all(
+            abs(float(p[0]) - ex[0]) <= 2.5 and abs(float(p[1]) - ex[1]) <= 2.5
+            for p, ex in zip(src_pts, expected)
+        )
+
     def _load_existing_calibration(self):
-        """Loads previous calibration if available."""
+        """Loads previous calibration file onto the studio canvas, rescaling across floor sizes if needed."""
         calib_file = self.active_target.existing_calib_file
+        self.loaded_calib_file = None
+
         if calib_file and calib_file.is_file():
             try:
                 proj = PlanarProjector.load_calibration(calib_file)
-                if proj.is_calibrated and len(proj.dst_points) == 4:
-                    self.corner_pins = [list(p) for p in proj.dst_points]
+                saved_fw = float(proj.floor_shape[1]) if (proj.floor_shape and proj.floor_shape[1] > 0) else float(self.floor_w)
+                saved_fh = float(proj.floor_shape[0]) if (proj.floor_shape and proj.floor_shape[0] > 0) else float(self.floor_h)
+                sx = float(self.floor_w) / saved_fw
+                sy = float(self.floor_h) / saved_fh
+
+                raw_pins = None
+                if proj.is_calibrated:
+                    if len(proj.dst_points) == 4 and self._are_full_frame_corners(proj.src_points, self.cam_w, self.cam_h):
+                        raw_pins = [list(p) for p in proj.dst_points]
+                    else:
+                        if not proj.camera_shape:
+                            proj.camera_shape = (self.cam_h, self.cam_w)
+                        quad = proj.get_projected_camera_quad()
+                        if quad is not None and len(quad) == 4:
+                            raw_pins = [[float(pt[0]), float(pt[1])] for pt in quad]
+                elif len(proj.dst_points) == 4:
+                    raw_pins = [list(p) for p in proj.dst_points]
+
+                if raw_pins is not None:
+                    self.corner_pins = [
+                        [float(p[0]) * sx, float(p[1]) * sy]
+                        for p in raw_pins
+                    ]
                     self.projector = proj
+                    self.projector.camera_shape = (self.cam_h, self.cam_w)
+                    self.projector.floor_shape = (self.floor_h, self.floor_w)
                     self.state = TransformState.from_corner_pins(
                         self.corner_pins, self.w0, self.h0, alpha=self.state.alpha
                     )
-                    self.set_toast(f"Loaded calibration for [{self.target_name}]")
+                    self.loaded_calib_file = calib_file
+                    self.set_toast(f"Loaded: {calib_file.name} [{self.target_name}]")
+                    print(f"✅ [Studio] Loaded previous calibration for [{self.target_name}] from: {calib_file}")
+                    return
             except Exception as e:
-                print(f"[Studio] Note: Could not parse existing calibration ({e})")
-        else:
-            cx, cy = self.floor_w / 2.0, self.floor_h / 2.0
-            self.state.cx = cx
-            self.state.cy = cy
-            self.state.rotation_deg = 0.0
-            self.state.scale = 1.0
-            self.state.aspect = 1.0
-            self.state.keystone = 1.0
-            self.corner_pins = self.state.to_corner_pins(self.floor_w, self.floor_h)
+                print(f"[Studio] Warning: Could not parse existing calibration at {calib_file} ({e})")
+
+        print(f"[Studio] No previous calibration found for [{self.target_name}] — using default centered view.")
+        cx, cy = self.floor_w / 2.0, self.floor_h / 2.0
+        self.state.cx = cx
+        self.state.cy = cy
+        self.state.rotation_deg = 0.0
+        self.state.scale = 1.0
+        self.state.aspect = 1.0
+        self.state.keystone = 1.0
+        self.corner_pins = self.state.to_corner_pins(self.floor_w, self.floor_h)
 
     def _recompute_corner_homography(self):
         """Computes homography H from the 4 corner handles."""
@@ -908,20 +1032,24 @@ class CanvaFigmaCalibrationStudio:
                 dx = fx - self.drag_start_floor[0]
                 dy = fy - self.drag_start_floor[1]
 
-                if self.tool_mode == "TRANSFORM":
-                    self.state.cx = np.clip(self.start_state_cx + dx, 0, self.floor_w)
-                    self.state.cy = np.clip(self.start_state_cy + dy, 0, self.floor_h)
-                    self.corner_pins = self.state.to_corner_pins(self.floor_w, self.floor_h)
+                # Preserve exact loaded/distorted corner geometry when translating quad rigidly
+                min_x = min(p[0] for p in self.start_pins)
+                max_x = max(p[0] for p in self.start_pins)
+                min_y = min(p[1] for p in self.start_pins)
+                max_y = max(p[1] for p in self.start_pins)
+                if min_x >= 0.0 and max_x <= self.floor_w and min_y >= 0.0 and max_y <= self.floor_h:
+                    cdx = float(np.clip(dx, -min_x, self.floor_w - max_x))
+                    cdy = float(np.clip(dy, -min_y, self.floor_h - max_y))
+                    new_pins = [[float(p[0] + cdx), float(p[1] + cdy)] for p in self.start_pins]
                 else:
-                    new_pins = []
-                    for p in self.start_pins:
-                        new_pins.append([
-                            float(np.clip(p[0] + dx, 0, self.floor_w)),
-                            float(np.clip(p[1] + dy, 0, self.floor_h))
-                        ])
-                    self.corner_pins = new_pins
-                    self.state.cx = float(np.mean([p[0] for p in new_pins]))
-                    self.state.cy = float(np.mean([p[1] for p in new_pins]))
+                    new_pins = [
+                        [float(np.clip(p[0] + dx, 0, self.floor_w)), float(np.clip(p[1] + dy, 0, self.floor_h))]
+                        for p in self.start_pins
+                    ]
+
+                self.corner_pins = new_pins
+                self.state.cx = float(np.mean([p[0] for p in new_pins]))
+                self.state.cy = float(np.mean([p[1] for p in new_pins]))
 
                 self._recompute_corner_homography()
                 self.has_unsaved_changes = True
@@ -1123,12 +1251,17 @@ class CanvaFigmaCalibrationStudio:
 
         # 5. Live Inspector Badges (Floating Bottom Left Pill)
         prop_y = self.disp_h - 22
-        calib_tag = "✅ Calibrated" if self.active_target.existing_calib_file else "⚠️ Uncalibrated"
+        if self.loaded_calib_file is not None:
+            calib_tag = f"Loaded: {self.loaded_calib_file.name}"
+        elif self.active_target.existing_calib_file is not None:
+            calib_tag = f"Saved: {self.active_target.existing_calib_file.name}"
+        else:
+            calib_tag = "Uncalibrated (Default)"
 
-        cv2.rectangle(canvas, (15, self.disp_h - 40), (660, self.disp_h - 8), (20, 20, 26), -1)
-        cv2.rectangle(canvas, (15, self.disp_h - 40), (660, self.disp_h - 8), (55, 55, 70), 1, lineType=cv2.LINE_AA)
+        cv2.rectangle(canvas, (15, self.disp_h - 40), (700, self.disp_h - 8), (20, 20, 26), -1)
+        cv2.rectangle(canvas, (15, self.disp_h - 40), (700, self.disp_h - 8), (55, 55, 70), 1, lineType=cv2.LINE_AA)
 
-        stat_txt = f"[{self.target_name}]  |  X:{int(self.state.cx)} Y:{int(self.state.cy)}  |  Scale:{self.state.scale*100:.0f}%  |  ∠{self.state.rotation_deg:.1f}°  |  {calib_tag}"
+        stat_txt = f"[{self.target_name}] | X:{int(self.state.cx)} Y:{int(self.state.cy)} | Scale:{self.state.scale*100:.0f}% | Rot:{self.state.rotation_deg:.1f} deg | {calib_tag}"
         cv2.putText(canvas, stat_txt, (25, prop_y), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (230, 230, 240), 1, cv2.LINE_AA)
 
         # 6. Toast Banner
@@ -1177,8 +1310,21 @@ class CanvaFigmaCalibrationStudio:
             except Exception:
                 pass
 
+        # If a differently named calibration file was previously loaded in the same folder, keep it updated too
+        if (
+            self.loaded_calib_file is not None
+            and self.loaded_calib_file.resolve() != self.output_path.resolve()
+            and self.loaded_calib_file.parent.resolve() == self.output_path.parent.resolve()
+        ):
+            try:
+                self.projector.save_calibration(self.loaded_calib_file)
+            except Exception:
+                pass
+        else:
+            self.loaded_calib_file = self.output_path
+
         self.has_unsaved_changes = False
-        self.set_toast(f"✅ Saved Calibration for [{self.target_name}]!")
+        self.set_toast(f"Saved: {self.output_path.name} [{self.target_name}]")
         print(f"✅ [Studio] Calibration saved to: {self.output_path}")
         return True
 
@@ -1273,6 +1419,7 @@ def parse_args():
         help="One or more camera series folders, custom directories, or image paths"
     )
     parser.add_argument("--floor-plan", type=str, default=str(DEFAULT_FLOOR_PLAN), help="Path to 2D floor plan image")
+    parser.add_argument("--calibration", type=str, default=None, help="Explicit calibration JSON file to load first")
     parser.add_argument("--list", action="store_true", help="List all available camera targets")
     return parser.parse_args()
 
@@ -1285,6 +1432,7 @@ def main():
         return
 
     resolved_paths = resolve_multi_targets(series_args=args.series, source_args=args.sources)
+    calib_override = Path(args.calibration) if args.calibration else None
 
     floor_plan_path = Path(args.floor_plan)
     if not floor_plan_path.is_file():
@@ -1298,12 +1446,14 @@ def main():
     if len(resolved_paths) == 1:
         studio = CanvaFigmaCalibrationStudio(
             floor_image=floor_img,
-            source_dir=resolved_paths[0]
+            source_dir=resolved_paths[0],
+            calibration_path=calib_override
         )
     else:
         studio = CanvaFigmaCalibrationStudio(
             floor_image=floor_img,
-            source_dirs=resolved_paths
+            source_dirs=resolved_paths,
+            calibration_path=calib_override
         )
     studio.run()
 

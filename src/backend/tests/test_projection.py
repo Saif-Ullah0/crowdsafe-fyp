@@ -785,6 +785,193 @@ def test_multi_folder_mismatched_frame_counts_loop_independently():
         assert long_indices == [1, 2, 3, 4, 5, 1, 2]
 
 
+def test_calibrate_preloads_any_existing_calibration_and_rescales_floor():
+    """Verify Calibration Studio discovers and loads any prior calibration file on open and rescales across floor sizes."""
+    from calibrate import CanvaFigmaCalibrationStudio, find_existing_calibration_file
+    import cv2
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        cam_dir = tmp_path / "custom_cam"
+        cam_dir.mkdir()
+        cv2.imwrite(str(cam_dir / "001.jpg"), np.full((240, 320, 3), 100, dtype=np.uint8))
+        # Numeric VIA annotation file must never be mistaken for a calibration file
+        with open(cam_dir / "001.json", "w", encoding="utf-8") as f:
+            json.dump({"001.jpg": {"regions": []}}, f)
+
+        # 1. Save calibration under non-default filename using older floor_shape (500, 500)
+        alt_calib = cam_dir / "custom_cam_calibration.json"
+        prior = PlanarProjector(camera_shape=(240, 320), floor_shape=(500, 500))
+        prior.compute_from_points(
+            [(0.0, 0.0), (320.0, 0.0), (320.0, 240.0), (0.0, 240.0)],
+            [(50.0, 100.0), (200.0, 100.0), (220.0, 300.0), (40.0, 300.0)],
+        )
+        prior.save_calibration(alt_calib)
+
+        assert find_existing_calibration_file(cam_dir) == alt_calib.resolve()
+
+        # Studio opens on (1000, 1000) floor plan -> pins should rescale accurately by 2x
+        floor_img = np.full((1000, 1000, 3), 220, dtype=np.uint8)
+        studio = CanvaFigmaCalibrationStudio(floor_image=floor_img, source_dir=cam_dir)
+        assert studio.loaded_calib_file == alt_calib.resolve()
+        expected_scaled = [(100.0, 200.0), (400.0, 200.0), (440.0, 600.0), (80.0, 600.0)]
+        for actual_pt, exp_pt in zip(studio.corner_pins, expected_scaled):
+            assert pytest.approx(actual_pt[0], abs=1.0) == exp_pt[0]
+            assert pytest.approx(actual_pt[1], abs=1.0) == exp_pt[1]
+        assert studio.projector.floor_shape == (1000, 1000)
+
+        # 2. Verify studio render displays Loaded status cleanly
+        rendered = studio.render()
+        assert rendered.shape == (studio.disp_h, studio.disp_w, 3)
+
+        # 3. Verify rigid BODY drag preserves asymmetric corner pin shape instead of snapping to symmetric box
+        studio.drag_mode = "BODY"
+        studio.drag_start_floor = (250.0, 400.0)
+        studio.start_pins = [list(p) for p in studio.corner_pins]
+        geo = studio._get_canvas_geometry()
+        dx_disp, dy_disp = studio.floor_to_disp(300.0, 450.0, geo)
+        studio._mouse_callback(cv2.EVENT_MOUSEMOVE, dx_disp, dy_disp, 0, None)
+        # Asymmetric skew between bottom pins (440 vs 80) and top pins (400 vs 100) must remain intact
+        top_w = studio.corner_pins[1][0] - studio.corner_pins[0][0]
+        bot_w = studio.corner_pins[2][0] - studio.corner_pins[3][0]
+        assert pytest.approx(top_w, abs=1.0) == 300.0
+        assert pytest.approx(bot_w, abs=1.0) == 360.0
+
+        # 4. Explicit custom calibration_path override
+        override_calib = tmp_path / "override.json"
+        p_over = PlanarProjector(camera_shape=(240, 320), floor_shape=(1000, 1000))
+        p_over.compute_from_points(
+            [(0.0, 0.0), (320.0, 0.0), (320.0, 240.0), (0.0, 240.0)],
+            [(600.0, 600.0), (850.0, 600.0), (850.0, 850.0), (600.0, 850.0)],
+        )
+        p_over.save_calibration(override_calib)
+        studio_over = CanvaFigmaCalibrationStudio(
+            floor_image=floor_img, source_dir=cam_dir, calibration_path=override_calib
+        )
+        assert studio_over.loaded_calib_file == override_calib.resolve()
+        assert pytest.approx(studio_over.corner_pins[0][0], abs=1.0) == 600.0
+
+        # 5. Interior correspondence src_points recover full projected camera corners
+        interior_calib = cam_dir / "calibration.json"
+        p_int = PlanarProjector(camera_shape=(240, 320), floor_shape=(1000, 1000))
+        p_int.compute_from_points(
+            [(80.0, 60.0), (240.0, 60.0), (240.0, 180.0), (80.0, 180.0)],
+            [(300.0, 300.0), (460.0, 300.0), (460.0, 420.0), (300.0, 420.0)],
+        )
+        p_int.save_calibration(interior_calib)
+        studio_int = CanvaFigmaCalibrationStudio(floor_image=floor_img, source_dir=cam_dir)
+        assert studio_int.loaded_calib_file == interior_calib.resolve()
+        # Extrapolated camera outer corners span [220, 240] to [540, 480]
+        assert pytest.approx(studio_int.corner_pins[0][0], abs=1.0) == 220.0
+        assert pytest.approx(studio_int.corner_pins[0][1], abs=1.0) == 240.0
+        assert pytest.approx(studio_int.corner_pins[2][0], abs=1.0) == 540.0
+        assert pytest.approx(studio_int.corner_pins[2][1], abs=1.0) == 480.0
+
+
+def test_crowd_sim_plus_pathway_exit_to_exit_and_collision_physics():
+    """Verify Plus-Pathway containment, diverse human behaviors (waits, U-turns, gossip, speeds), and TTC evasion."""
+    from core.crowd_sim import TransitCrowdSimulator, SimulatedPerson
+
+    sim = TransitCrowdSimulator(target_occupancy=32, min_separation_m=1.48, seed=42)
+    sim.warmup_population(dt=1.0 / 15.0, steps=450)
+    sim.completed_trips = 0
+    sim.uturns_performed = 0
+    sim.pauses_performed = 0
+    sim.gossip_groups_completed = 0
+
+    observed_behaviors = set()
+    observed_desired_speeds = []
+    for _ in range(450):
+        sim.step(dt=1.0 / 15.0, substeps=4)
+        assert sim.all_inside_plus_pathway() is True
+        assert sim.min_pairwise_distance() >= 1.46
+        assert sim.min_fountain_distance() >= 2.95
+        for ag in sim.agents:
+            observed_behaviors.add(ag.behavior)
+            observed_desired_speeds.append(ag.desired_speed)
+            if not ag.did_uturn and not ag.has_gossiped and ag.behavior != "gossip":
+                assert ag.entry_exit != ag.target_exit
+
+    assert sim.completed_trips > 0, "Expected commuters to finish entrance->exit trips"
+    assert sim.pauses_performed > 0, "Expected humans to briefly pause/delay"
+    assert sim.uturns_performed > 0, "Expected humans to perform curved U-turns"
+    assert sim.gossip_groups_completed > 0, "Expected micro-groups to unite, gossip cleanly, and disperse"
+    assert {"fast", "slow", "gossip", "waiter", "uturn"}.issubset(observed_behaviors)
+    assert max(observed_desired_speeds) - min(observed_desired_speeds) >= 0.70
+
+    # Explicit head-on collision physics test inside South Plus arm
+    headon_sim = TransitCrowdSimulator(target_occupancy=0, min_separation_m=1.48, continuous_arrivals=False)
+    p1 = SimulatedPerson(
+        agent_id=1,
+        pos=np.array([18.0, 3.0], dtype=np.float64),
+        vel=np.array([0.0, 1.3], dtype=np.float64),
+        entry_exit="S",
+        target_exit="N",
+        waypoints=[np.array([18.0, 12.0], dtype=np.float64)],
+        desired_speed=1.35,
+    )
+    p2 = SimulatedPerson(
+        agent_id=2,
+        pos=np.array([18.0, 12.0], dtype=np.float64),
+        vel=np.array([0.0, -1.3], dtype=np.float64),
+        entry_exit="N",
+        target_exit="S",
+        waypoints=[np.array([18.0, 3.0], dtype=np.float64)],
+        desired_speed=1.35,
+    )
+    headon_sim.agents = [p1, p2]
+
+    max_lat_sep = 0.0
+    for _ in range(120):
+        headon_sim.step(dt=1.0 / 15.0, substeps=4)
+        if len(headon_sim.agents) == 2:
+            assert headon_sim.min_pairwise_distance() >= 1.46
+            max_lat_sep = max(max_lat_sep, abs(float(p1.pos[0] - p2.pos[0])))
+        if len(headon_sim.agents) == 0:
+            break
+
+    assert max_lat_sep >= 0.4, f"Expected predictive lateral evasion, got {max_lat_sep:.2f}m"
+    assert headon_sim.completed_trips == 2
+
+
+def test_generate_sim_dataset_and_window2_projection():
+    """Verify generated Screen 2 simulation dataset loads in ProjectorApp and renders cleanly with zero errors."""
+    from generate_sim_dataset import generate_simulation_dataset
+    from projector_app import ProjectorApp
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_dir = Path(tmp_dir) / "sim_test"
+        summary = generate_simulation_dataset(
+            output_dir=out_dir,
+            num_frames=12,
+            num_agents=18,
+            fps=15.0,
+            min_separation_m=1.48,
+            warmup_frames=450,
+            seed=99,
+        )
+        assert summary["num_frames"] == 12
+        assert summary["strictly_inside_plus_pathway"] is True
+        assert summary["avg_active_agents"] > 5.0
+        assert summary["observed_min_pairwise_dist_m"] >= 1.46
+        assert (out_dir / "calibration.json").is_file()
+        assert (out_dir / "scenario_summary.json").is_file()
+
+        app = ProjectorApp(source_dir=out_dir, headless=True, theme="dark")
+        assert app.active_stream.is_calibrated_file is True
+        streams_data = app._step_streams()
+        assert len(streams_data[0][2]) > 0
+
+        w2_dark = app.render_floor_projection_with_dots(frame_idx=1, streams_data=streams_data)
+        assert w2_dark.shape == (680, 680, 3)
+
+        app.toggle_theme()
+        app.toggle_video_overlay()
+        w2_light_vid = app.render_floor_projection_with_dots(frame_idx=1, streams_data=streams_data)
+        assert w2_light_vid.shape == (680, 680, 3)
+        assert not np.array_equal(w2_dark, w2_light_vid)
+
+
 
 
 

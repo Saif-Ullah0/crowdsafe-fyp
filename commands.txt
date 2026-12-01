@@ -1,0 +1,8 @@
+Ai-Demo:
+mvp/.venv/bin/python src/backend/projector_app.py --series sim_transit_flow --fps 15
+
+4 Calibrated Camera Jointly
+.venv/bin/python src/backend/projector_app.py --series 41 42 43 44 --fps 15
+
+Calibrate DataSet
+.venv/bin/python src/backend/calibrate.py --series 44
