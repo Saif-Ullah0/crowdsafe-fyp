@@ -38,6 +38,7 @@ export default function Dashboard() {
   const [mode, setMode] = useState<DashboardMode>("SIMULATION");
   const [simScenario, setSimScenario] = useState<SimScenario>("NORMAL");
   const [legalModal, setLegalModal] = useState<LegalModal>(null);
+  const [viewMode, setViewMode] = useState<"CCTV" | "CAD">("CCTV");
   const [clock, setClock] = useState<string>("00:00:00");
 
   const [latestAlert, setLatestAlert] = useState<TelemetryPayload | null>(null);
@@ -504,25 +505,54 @@ export default function Dashboard() {
       <main className="flex-1 grid grid-cols-12 min-h-0">
         {/* LEFT PANE (7 cols): Spatial Matrix + Zone Telemetry Table */}
         <div className="col-span-7 border-r border-[#1F242D] flex flex-col min-h-0">
-          {/* Spatial Matrix Panel */}
+          {/* Spatial Matrix / CAD Floor Plan Panel */}
           <div className="flex-1 flex flex-col min-h-0 border-b border-[#1F242D]">
-            <div className="px-4 py-2 border-b border-[#1F242D] bg-[#101318] flex items-center justify-between text-[11px] font-mono shrink-0">
-              <span className="text-[#C5CBD3] font-semibold">
-                CAM-01: MCNN SPATIAL DENSITY MATRIX
-              </span>
+            <div className="px-4 py-1.5 border-b border-[#1F242D] bg-[#101318] flex items-center justify-between text-[11px] font-mono shrink-0">
+              <div className="flex items-center gap-3">
+                <span className="text-[#C5CBD3] font-semibold">
+                  {viewMode === "CCTV"
+                    ? "CAM-01: MCNN SPATIAL DENSITY MATRIX"
+                    : "PHASE 2: PLANAR HOMOGRAPHY CAD PROJECTION"}
+                </span>
+                <div className="flex items-center border border-[#1F242D] bg-[#0B0D10]">
+                  <button
+                    onClick={() => setViewMode("CCTV")}
+                    className={`px-2 py-0.5 text-[10px] ${
+                      viewMode === "CCTV"
+                        ? "bg-[#243447] text-[#F3F4F6]"
+                        : "text-[#7D8590]"
+                    }`}
+                  >
+                    CCTV MATRIX
+                  </button>
+                  <button
+                    onClick={() => setViewMode("CAD")}
+                    className={`px-2 py-0.5 text-[10px] border-l border-[#1F242D] ${
+                      viewMode === "CAD"
+                        ? "bg-[#243447] text-[#F3F4F6]"
+                        : "text-[#7D8590]"
+                    }`}
+                  >
+                    CAD FLOOR PLAN
+                  </button>
+                </div>
+              </div>
+
               <span className="text-[#7D8590]">
-                {mode === "SIMULATION" ? "SOURCE: SIMULATED STREAM" : "SOURCE: /API/WEBHOOK"} | GRID: 20X10
+                {viewMode === "CCTV"
+                  ? `${mode === "SIMULATION" ? "SAMPLE CORRIDOR (SIM)" : "/API/WEBHOOK"} | 20X10`
+                  : "DIRECT H_DISP (1.2MS) | 4-CAM TRANSIT"}
               </span>
             </div>
 
             <div className="flex-1 bg-[#080A0E] p-3 flex items-center justify-center min-h-0">
               {booting ? (
                 <div className="w-full h-full bg-[#141820]" />
-              ) : (
+              ) : viewMode === "CCTV" ? (
                 <div className="relative w-full h-full border border-[#1F242D] overflow-hidden bg-[#080A0E]">
                   <img
                     src="/cctv-corridor.jpg"
-                    alt="B-Block Main Corridor CCTV Feed"
+                    alt="Sample Corridor CCTV Feed"
                     className="w-full h-full object-cover opacity-80"
                   />
                   <canvas
@@ -530,6 +560,14 @@ export default function Dashboard() {
                     width={760}
                     height={340}
                     className="absolute inset-0 w-full h-full"
+                  />
+                </div>
+              ) : (
+                <div className="relative w-full h-full border border-[#1F242D] overflow-hidden bg-[#080A0E] flex items-center justify-center">
+                  <img
+                    src="/cad-floorplan.jpeg"
+                    alt="Planar Homography CAD Floor Plan Projection"
+                    className="w-full h-full object-contain"
                   />
                 </div>
               )}
