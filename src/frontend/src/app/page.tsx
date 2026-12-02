@@ -565,7 +565,7 @@ export default function Dashboard() {
               ) : (
                 <div className="relative w-full h-full border border-[#1F242D] overflow-hidden bg-[#080A0E] flex items-center justify-center">
                   <img
-                    src="/cad-floorplan.jpeg"
+                    src="/cad-floorplan.jpg"
                     alt="Planar Homography CAD Floor Plan Projection"
                     className="w-full h-full object-contain"
                   />
