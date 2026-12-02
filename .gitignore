@@ -25,3 +25,25 @@ out/
 Thumbs.db
 .vscode/
 .idea/
+
+# Ignore dataset and raw media images
+*.jpg
+*.jpeg
+*.png
+*.npy
+*.mat
+
+# Keep required frontend public assets tracked
+!src/frontend/public/
+!src/frontend/public/*.jpg
+!src/frontend/public/*.jpeg
+!src/frontend/public/*.png
+
+
+# Ignore raw datasets, archives, and model weights
+datasets/
+*.zip
+*.pth
+*.pth.tar
+models/*/weights/
+models/CSRNet/part_*.json
