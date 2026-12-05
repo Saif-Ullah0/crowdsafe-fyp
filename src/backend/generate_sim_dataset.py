@@ -114,9 +114,12 @@ def generate_simulation_dataset(
     min_separation_m: float = 1.48,
     warmup_frames: int = 900,
     seed: int = 42,
+    scenario: str = "normal",
 ) -> dict:
     """
     Generates simulated images, VIA annotations, exact floor calibration JSON, and summary metrics.
+    Supports scenario='normal' (well-spaced daily concourse flow) and scenario='surge'
+    (high-density turnstile bottleneck surge triggering MODERATE/HIGH/CRITICAL risk clusters).
     """
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -130,6 +133,7 @@ def generate_simulation_dataset(
         min_separation_m=min_separation_m,
         seed=seed,
         continuous_arrivals=True,
+        scenario=scenario,
     )
     dt = 1.0 / float(fps)
 
@@ -222,6 +226,7 @@ def generate_simulation_dataset(
 
     summary = {
         "dataset_name": output_dir.name,
+        "scenario": scenario,
         "num_frames": num_frames,
         "target_occupancy": num_agents,
         "avg_active_agents": round(float(np.mean(agent_counts)), 2) if agent_counts else 0.0,
@@ -243,23 +248,31 @@ def generate_simulation_dataset(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate realistic non-overlapping crowd dataset for Screen 2")
-    parser.add_argument("--output", type=str, default=str(REPO_ROOT / "DataSet" / "sim_transit_flow"), help="Output dataset directory")
+    parser = argparse.ArgumentParser(description="Generate realistic crowd simulation datasets for Screen 2 & Analytics")
+    parser.add_argument("--scenario", type=str, default="normal", choices=["normal", "surge"], help="Simulation scenario ('normal' or bottleneck 'surge')")
+    parser.add_argument("--output", type=str, default=None, help="Output dataset directory")
     parser.add_argument("--frames", type=int, default=600, help="Number of frames to generate (default: 600)")
-    parser.add_argument("--agents", type=int, default=32, help="Target simultaneous pedestrians (default: 32)")
+    parser.add_argument("--agents", type=int, default=None, help="Target simultaneous pedestrians (default: 32 normal / 68 surge)")
     parser.add_argument("--fps", type=float, default=15.0, help="Simulation frame rate (default: 15.0)")
-    parser.add_argument("--min-sep", type=float, default=1.48, help="Minimum separation between pedestrians in meters (default: 1.48)")
+    parser.add_argument("--min-sep", type=float, default=None, help="Minimum separation between pedestrians in meters (default: 1.48 normal / 0.52 surge)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     args = parser.parse_args()
 
-    print(f"Generating realistic crowd flow dataset at: {args.output} ...")
+    out_dir = Path(args.output) if args.output else (
+        REPO_ROOT / "DataSet" / ("sim_bottleneck_surge" if args.scenario == "surge" else "sim_transit_flow")
+    )
+    agents = args.agents if args.agents is not None else (68 if args.scenario == "surge" else 32)
+    min_sep = args.min_sep if args.min_sep is not None else (0.50 if args.scenario == "surge" else 1.48)
+
+    print(f"Generating realistic crowd flow dataset ({args.scenario}) at: {out_dir} ...")
     summary = generate_simulation_dataset(
-        output_dir=Path(args.output),
+        output_dir=out_dir,
         num_frames=args.frames,
-        num_agents=args.agents,
+        num_agents=agents,
         fps=args.fps,
-        min_separation_m=args.min_sep,
+        min_separation_m=min_sep,
         seed=args.seed,
+        scenario=args.scenario,
     )
     print(f"Done! Summary: {json.dumps(summary, indent=2)}")
 

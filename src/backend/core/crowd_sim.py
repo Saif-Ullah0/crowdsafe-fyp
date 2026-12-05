@@ -164,6 +164,7 @@ class SimulatedPerson:
     regime_timer_s: float = 1.4
     gait_phase: float = 0.0
     fidget_offset: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=np.float64))
+    fidget_target: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=np.float64))
     fidget_timer_s: float = 1.0
     pause_anchor: Optional[np.ndarray] = None
     last_pause_age_s: float = -10.0
@@ -186,13 +187,16 @@ class TransitCrowdSimulator:
         min_separation_m: float = 1.48,
         seed: int = 42,
         continuous_arrivals: bool = True,
-        arrival_interval_s: float = 0.42,
+        arrival_interval_s: Optional[float] = None,
+        scenario: str = "normal",
     ):
         self.rng = np.random.default_rng(seed)
+        self.scenario = str(scenario).lower()
         self.target_occupancy = int(target_occupancy)
         self.min_separation_m = float(min_separation_m)
         self.continuous_arrivals = continuous_arrivals
-        self.arrival_interval_s = float(arrival_interval_s)
+        default_arr = 0.14 if self.scenario == "surge" else 0.42
+        self.arrival_interval_s = float(arrival_interval_s if arrival_interval_s is not None else default_arr)
         self._arrival_accum_s = self.arrival_interval_s
 
         self.walls = build_design4_walls()
@@ -446,7 +450,11 @@ class TransitCrowdSimulator:
             )
             roll = float(self.rng.random())
             other_gates = [g for g in GATEWAY_IDS if g != entry_gate]
-            target_gate = str(self.rng.choice(other_gates))
+            if self.scenario == "surge" and self.rng.random() < 0.72:
+                hot_targets = [g for g in ("N", "E") if g != entry_gate]
+                target_gate = str(self.rng.choice(hot_targets))
+            else:
+                target_gate = str(self.rng.choice(other_gates))
 
             # Assign human archetype & tailored journey
             group_id: Optional[int] = None
@@ -711,51 +719,64 @@ class TransitCrowdSimulator:
             if agent.pause_remaining_s > 0.0 or agent.in_gossip:
                 agent.fidget_timer_s -= dt
                 if agent.fidget_timer_s <= 0.0:
-                    agent.fidget_timer_s = float(self.rng.uniform(0.55, 1.45))
+                    agent.fidget_timer_s = float(self.rng.uniform(1.1, 2.4))
                     ang = float(self.rng.uniform(0.0, 2.0 * math.pi))
-                    rad = float(self.rng.uniform(0.08, 0.28) if agent.in_gossip else self.rng.uniform(0.05, 0.16))
-                    agent.fidget_offset = np.array([rad * math.cos(ang), rad * math.sin(ang)], dtype=np.float64)
+                    rad = float(self.rng.uniform(0.06, 0.22) if agent.in_gossip else self.rng.uniform(0.04, 0.12))
+                    agent.fidget_target = np.array([rad * math.cos(ang), rad * math.sin(ang)], dtype=np.float64)
+                agent.fidget_offset += (agent.fidget_target - agent.fidget_offset) * min(1.0, 2.2 * dt)
             elif agent.allow_spontaneous_stops:
                 agent.pause_anchor = None
+                agent.fidget_target = np.zeros(2, dtype=np.float64)
                 agent.fidget_offset = np.zeros(2, dtype=np.float64)
                 agent.regime_timer_s -= dt
                 if agent.regime_timer_s <= 0.0:
-                    agent.regime_timer_s = float(self.rng.uniform(0.65, 2.25))
+                    agent.regime_timer_s = float(self.rng.uniform(1.6, 3.6))
                     df_fountain = math.hypot(float(agent.pos[0]) - FOUNTAIN_CENTER_M[0], float(agent.pos[1]) - FOUNTAIN_CENTER_M[1])
                     dist_final = (
                         math.hypot(float(agent.pos[0] - agent.waypoints[-1][0]), float(agent.pos[1] - agent.waypoints[-1][1]))
                         if agent.waypoints
                         else 0.0
                     )
-                    pause_prob = 0.16 if df_fountain < 7.2 else 0.10
+                    pause_prob = 0.065 if df_fountain < 7.2 else 0.035
                     can_spontaneous_pause = (
-                        (agent.age_s - agent.last_pause_age_s) >= 6.5
+                        (agent.age_s - agent.last_pause_age_s) >= 11.0
                         and agent.behavior != "fast"
                         and dist_final > 4.5
                         and agent.group_id is None
                     )
                     if can_spontaneous_pause and self.rng.random() < pause_prob:
-                        agent.pause_remaining_s = float(self.rng.uniform(0.65, 1.85))
+                        agent.pause_remaining_s = float(self.rng.uniform(0.95, 2.30))
                         agent.pause_anchor = agent.pos.copy()
                         agent.last_pause_age_s = agent.age_s
                         self.pauses_performed += 1
                     elif agent.desired_speed < 0.90:
-                        agent.pace_target = float(self.rng.uniform(0.84, 1.24))
+                        agent.pace_target = float(self.rng.uniform(0.88, 1.18))
+                    elif self.scenario == "surge" and (
+                        (14.5 <= agent.pos[0] <= 23.5 and 27.5 <= agent.pos[1] <= 34.5 and agent.target_exit == "N")
+                        or (26.5 <= agent.pos[0] <= 33.5 and 14.5 <= agent.pos[1] <= 23.5 and agent.target_exit == "E")
+                    ):
+                        # Simulated turnstile bottleneck queue drag creating localized HIGH/CRITICAL clusters
+                        agent.pace_target = float(self.rng.uniform(0.28, 0.55))
+                        if can_spontaneous_pause and self.rng.random() < 0.30:
+                            agent.pause_remaining_s = float(self.rng.uniform(1.2, 2.8))
+                            agent.pause_anchor = agent.pos.copy()
+                            agent.last_pause_age_s = agent.age_s
+                            self.pauses_performed += 1
                     else:
                         p_roll = float(self.rng.random())
                         if p_roll < 0.22:
-                            agent.pace_target = float(self.rng.uniform(0.45, 0.72))
-                        elif p_roll < 0.72:
-                            agent.pace_target = float(self.rng.uniform(0.88, 1.15))
+                            agent.pace_target = float(self.rng.uniform(0.65, 0.84))
+                        elif p_roll < 0.74:
+                            agent.pace_target = float(self.rng.uniform(0.90, 1.12))
                         else:
-                            agent.pace_target = float(self.rng.uniform(1.18, 1.42))
+                            agent.pace_target = float(self.rng.uniform(1.14, 1.28))
 
-                agent.ou_spd += (agent.pace_target - agent.ou_spd) * min(1.0, 2.6 * dt) + float(
-                    self.rng.normal(0.0, 0.11 * math.sqrt(dt))
+                agent.ou_spd += (agent.pace_target - agent.ou_spd) * min(1.0, 1.35 * dt) + float(
+                    self.rng.normal(0.0, 0.045 * math.sqrt(dt))
                 )
-                agent.ou_spd = float(np.clip(agent.ou_spd, 0.38, 1.46))
-                agent.ou_lat += (-1.25 * agent.ou_lat) * dt + float(self.rng.normal(0.0, 0.65 * math.sqrt(dt)))
-                agent.ou_lat = float(np.clip(agent.ou_lat, -0.60, 0.60))
+                agent.ou_spd = float(np.clip(agent.ou_spd, 0.55, 1.32))
+                agent.ou_lat += (-0.95 * agent.ou_lat) * dt + float(self.rng.normal(0.0, 0.28 * math.sqrt(dt)))
+                agent.ou_lat = float(np.clip(agent.ou_lat, -0.36, 0.36))
 
         for _ in range(substeps):
             positions = np.array([a.pos for a in self.agents], dtype=np.float64)
@@ -774,20 +795,20 @@ class TransitCrowdSimulator:
                     to_center = grp.spot - positions[i]
                     if math.hypot(float(to_center[0]), float(to_center[1])) > 1e-3:
                         agent.yaw = math.atan2(float(to_center[1]), float(to_center[0])) + 0.25 * math.sin(agent.sway_phase)
-                    slot_pull = (slot - positions[i]) * 2.2
-                    f_total[i] += agent.mass * (slot_pull - velocities[i]) / 0.28
+                    slot_pull = (slot - positions[i]) * 1.9
+                    f_total[i] += agent.mass * (slot_pull - velocities[i]) / 0.36
                     continue
 
                 # Handle mid-journey wait/delay with slight standing weight shift
                 if agent.pause_remaining_s > 0.0:
                     agent.pause_remaining_s = max(0.0, agent.pause_remaining_s - sub_dt)
-                    agent.yaw += 0.35 * math.sin(agent.sway_phase * 0.7) * sub_dt
+                    agent.yaw += 0.25 * math.sin(agent.sway_phase * 0.7) * sub_dt
                     if agent.pause_anchor is not None:
                         anchor = agent.pause_anchor + agent.fidget_offset
-                        hold_pull = (anchor - positions[i]) * 2.0
-                        f_total[i] += agent.mass * (hold_pull - velocities[i]) / 0.24
+                        hold_pull = (anchor - positions[i]) * 1.8
+                        f_total[i] += agent.mass * (hold_pull - velocities[i]) / 0.35
                     else:
-                        f_total[i] += agent.mass * (-velocities[i]) / 0.24
+                        f_total[i] += agent.mass * (-velocities[i]) / 0.35
                     continue
 
                 if agent.wp_idx >= len(agent.waypoints):
@@ -831,18 +852,18 @@ class TransitCrowdSimulator:
                     perp = np.array([-e_dir[1], e_dir[0]], dtype=np.float64)
                     sway_scale = min(1.0, dist / 2.2) if is_final_wp else 1.0
                     wander_lat = (
-                        agent.ou_lat * 0.52
+                        agent.ou_lat * 0.38
                         + math.sin(agent.sway_phase) * (agent.sway_amp * 0.55)
-                        + math.sin(agent.gait_phase) * (0.09 if agent.allow_spontaneous_stops else 0.0)
+                        + math.sin(agent.gait_phase) * (0.025 if agent.allow_spontaneous_stops else 0.0)
                     ) * sway_scale
                     steered_dir = e_dir + wander_lat * perp
                     sd_norm = max(math.hypot(float(steered_dir[0]), float(steered_dir[1])), 1e-4)
                     steered_dir /= sd_norm
 
-                    gait_surge = 1.0 + (0.09 * math.cos(agent.gait_phase) if agent.allow_spontaneous_stops else 0.0)
-                    speed_mod = agent.ou_spd * gait_surge * (1.0 + 0.08 * math.sin(0.7 * agent.sway_phase + agent.agent_id))
+                    gait_surge = 1.0 + (0.035 * math.cos(agent.gait_phase) if agent.allow_spontaneous_stops else 0.0)
+                    speed_mod = agent.ou_spd * gait_surge * (1.0 + 0.07 * math.sin(0.6 * agent.sway_phase + agent.agent_id))
                     v_des = steered_dir * (agent.desired_speed * speed_mod)
-                    f_total[i] += agent.mass * (v_des - velocities[i]) / 0.24
+                    f_total[i] += agent.mass * (v_des - velocities[i]) / 0.34
 
             # 2. Collision avoidance physics: vectorized TTC anticipatory evasion + personal-space repulsion
             if n > 1:
@@ -857,10 +878,12 @@ class TransitCrowdSimulator:
                     d = np.sqrt(d2_all[active_mask])
                     n_ij = dp / np.maximum(d, 1e-4)[:, None]
 
-                    rep_mask = d < (self.min_separation_m + 0.55)
+                    rep_pad = 0.20 if self.scenario == "surge" else 0.55
+                    rep_gain = 150.0 if self.scenario == "surge" else 420.0
+                    rep_mask = d < (self.min_separation_m + rep_pad)
                     if np.any(rep_mask):
                         pen = self.min_separation_m - d[rep_mask]
-                        rep_mag = 420.0 * np.exp(np.clip(pen / 0.22, -10.0, 3.8))
+                        rep_mag = rep_gain * np.exp(np.clip(pen / 0.22, -10.0, 3.8))
                         f_rep = rep_mag[:, None] * n_ij[rep_mask]
                         np.add.at(f_total, iu[rep_mask], f_rep)
                         np.add.at(f_total, ju[rep_mask], -f_rep)
