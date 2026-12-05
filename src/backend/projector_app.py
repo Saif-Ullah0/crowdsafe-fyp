@@ -43,6 +43,14 @@ from core.detection_source import (
     ModelDetectionSource,
     PersonDetection
 )
+from core.crowd_analytics import (
+    CrowdFrameAnalytics,
+    RISK_COLORS_BGR,
+    TemporalRiskSmoother,
+    analyze_crowd_clusters,
+    floor_px_to_meters,
+    meters_to_disp_px,
+)
 from calibrate import (
     CalibrationGUI,
     resolve_series_path,
@@ -59,6 +67,13 @@ def draw_uniform_person_dot(canvas: np.ndarray, dx: int, dy: int):
     cv2.circle(canvas, (dx, dy), 7, (0, 140, 255), 2, cv2.LINE_AA)
     cv2.circle(canvas, (dx, dy), 5, (255, 255, 255), 1, cv2.LINE_AA)
     cv2.circle(canvas, (dx, dy), 3, (0, 0, 255), -1, cv2.LINE_AA)
+
+
+def draw_risk_person_dot(canvas: np.ndarray, dx: int, dy: int, color_bgr: Tuple[int, int, int], radius: int = 5):
+    """Draws a compact risk-colored pedestrian dot cleanly suited for dense crowd clusters."""
+    cv2.circle(canvas, (dx, dy), radius + 1, (15, 15, 20), 1, cv2.LINE_AA)
+    cv2.circle(canvas, (dx, dy), radius, color_bgr, -1, cv2.LINE_AA)
+    cv2.circle(canvas, (dx, dy), max(1, radius - 3), (255, 255, 255), -1, cv2.LINE_AA)
 
 
 @dataclass
@@ -110,12 +125,18 @@ def parse_args():
     parser.add_argument("--mode", type=str, default="annotation", choices=["annotation", "model"], help="Detection engine mode")
     parser.add_argument("--headless", action="store_true", help="Run without opening GUI windows")
     parser.add_argument("--max-frames", type=int, default=None, help="Stop after N frames")
+    parser.add_argument("--no-analytics", action="store_true", help="Disable Window 4 (Window 2 Crowd Analytics copy)")
+    parser.add_argument("--show-badges", action="store_true", default=False, help="Show floating per-cluster numeric badges on Window 4 (default: False)")
+    parser.add_argument("--eps-m", type=float, default=2.0, help="DBSCAN clustering radius in meters (default: 2.0)")
+    parser.add_argument("--min-samples", type=int, default=3, help="DBSCAN min_samples per cluster (default: 3)")
+    parser.add_argument("--merge-radius-m", type=float, default=0.55, help="Cross-camera deduplication radius in meters (default: 0.55)")
+    parser.add_argument("--min-risk-count", type=int, default=4, help="Minimum cluster headcount before risk escalates past SAFE (default: 4)")
     parser.add_argument("--list", action="store_true", help="List all available camera series")
     return parser.parse_args()
 
 
 class ProjectorApp:
-    """Manages synchronized 3-window continuous playback and 2D floor projection with multi-folder support."""
+    """Manages synchronized multi-window playback, 2D floor projection, and crowd density analytics."""
 
     def __init__(
         self,
@@ -129,7 +150,13 @@ class ProjectorApp:
         theme: str = "dark",
         overlay: bool = False,
         show_video: bool = False,
-        source_dirs: Optional[Sequence[Union[Path, str]]] = None
+        source_dirs: Optional[Sequence[Union[Path, str]]] = None,
+        show_analytics: bool = True,
+        show_cluster_badges: bool = False,
+        cluster_eps_m: float = 2.0,
+        cluster_min_samples: int = 3,
+        cluster_merge_radius_m: float = 0.55,
+        cluster_min_risk_count: int = 4,
     ):
         self.target_fps = max(float(target_fps), 0.1)
         self.interval = 1.0 / self.target_fps
@@ -142,6 +169,14 @@ class ProjectorApp:
         self.theme = theme.lower() if theme in ["dark", "light"] else "dark"
         self.show_overlay = bool(overlay)  # Toggleable with 'o' key (default: False/Clear)
         self.show_video = bool(show_video)  # Toggleable with 'v' key (default: False/Clean Map + Dots)
+        self.show_analytics = bool(show_analytics)
+        self.show_cluster_badges = bool(show_cluster_badges)
+        self.cluster_eps_m = float(cluster_eps_m)
+        self.cluster_min_samples = int(cluster_min_samples)
+        self.cluster_merge_radius_m = float(cluster_merge_radius_m)
+        self.cluster_min_risk_count = int(cluster_min_risk_count)
+        self.last_analytics: Optional[CrowdFrameAnalytics] = None
+        self._analytics_smoother = TemporalRiskSmoother()
 
         # Shared model inference engine (initialized once on demand when mode == 'model')
         self._shared_density_engine = None
@@ -239,10 +274,11 @@ class ProjectorApp:
             _, _, _, _, _, gw, gh = self._compute_grid_layout(len(self.streams))
             self.disp_cam_size = (gw, gh)
 
-        # 3 Distinct Window Names
+        # 4 Distinct Window Names (Window 4 is the Analytics copy of Window 2)
         self.win_floor_proj = "1. Floor Plan (No Camera Projection)"
         self.win_floor_dots = "2. Floor Plan + Projection + Human Dots"
         self.win_cam_video = self._build_win3_title()
+        self.win_floor_analytics = "4. Crowd Analytics (Density & Risk Clusters)"
 
         # Initialize GUI windows
         if not self.headless:
@@ -296,7 +332,7 @@ class ProjectorApp:
         return f"3. Camera Video Feed [{self.active_stream.name}]"
 
     def _init_gui_windows(self):
-        """Creates and positions all 3 OpenCV windows."""
+        """Creates and positions all active OpenCV windows cleanly."""
         try:
             cv2.namedWindow(self.win_floor_proj, cv2.WINDOW_NORMAL)
             cv2.resizeWindow(self.win_floor_proj, self.disp_floor_w, self.disp_floor_h)
@@ -309,6 +345,11 @@ class ProjectorApp:
             cv2.namedWindow(self.win_cam_video, cv2.WINDOW_NORMAL)
             cv2.resizeWindow(self.win_cam_video, self.disp_cam_size[0], self.disp_cam_size[1])
             cv2.moveWindow(self.win_cam_video, 30, 760)
+
+            if self.show_analytics:
+                cv2.namedWindow(self.win_floor_analytics, cv2.WINDOW_NORMAL)
+                cv2.resizeWindow(self.win_floor_analytics, self.disp_floor_w, self.disp_floor_h)
+                cv2.moveWindow(self.win_floor_analytics, 730, 760)
         except Exception as e:
             print(f"[Projector] Warning: GUI window creation failed ({e}). Running in headless mode.")
             self.headless = True
@@ -435,11 +476,28 @@ class ProjectorApp:
         print(f"📐 [Projector] Boundary Outline & Arrow: {status}")
 
     def toggle_video_overlay(self):
-        """Toggles warped camera video projection over Window 2 floor plan ON/OFF."""
+        """Toggles warped camera video projection over Window 2 / Window 4 floor plan ON/OFF."""
         self.show_video = not self.show_video
         status = "ON (Warped Feed)" if self.show_video else "OFF (Clean Map + Dots)"
         self.set_toast(f"Video Overlay: {status}")
-        print(f"📹 [Projector] Window 2 Video Overlay: {status}")
+        print(f"📹 [Projector] Floor Video Overlay: {status}")
+
+    def toggle_analytics(self):
+        """Toggles Window 4 (Crowd Density & Risk Analytics copy of Window 2) ON/OFF."""
+        self.show_analytics = not self.show_analytics
+        status = "ON" if self.show_analytics else "OFF"
+        self.set_toast(f"Window 4 Analytics: {status}")
+        print(f"📊 [Projector] Window 4 Crowd Analytics: {status}")
+        if not self.headless:
+            try:
+                if self.show_analytics:
+                    cv2.namedWindow(self.win_floor_analytics, cv2.WINDOW_NORMAL)
+                    cv2.resizeWindow(self.win_floor_analytics, self.disp_floor_w, self.disp_floor_h)
+                    cv2.moveWindow(self.win_floor_analytics, 730, 760)
+                else:
+                    cv2.destroyWindow(self.win_floor_analytics)
+            except Exception:
+                pass
 
     def toggle_win3_grid(self):
         """Toggles Window 3 between multi-camera grid mosaic and single focused camera view."""
@@ -520,6 +578,7 @@ class ProjectorApp:
         self.active_series_idx = (self.active_series_idx + direction) % len(self.series_list)
         next_dir = self.series_list[self.active_series_idx]
         self.streams[0] = self._create_camera_stream(next_dir, custom_calib=None)
+        self._analytics_smoother.reset()
 
         if not self.headless:
             cv2.setWindowTitle(self.win_cam_video, self._build_win3_title())
@@ -579,7 +638,7 @@ class ProjectorApp:
         Only UI button interactions (e.g. Theme Toggle Button in Window 2) are processed.
         """
         if event == cv2.EVENT_LBUTTONDOWN:
-            if param == "win2":
+            if param in ("win2", "win4"):
                 bx1, by1, bx2, by2 = self.theme_btn_rect
                 if bx1 <= x <= bx2 and by1 <= y <= by2:
                     self.toggle_theme()
@@ -607,8 +666,8 @@ class ProjectorApp:
         """Renders a translucent dark header bar on a display canvas."""
         w = canvas.shape[1]
         hud_bar = canvas[:hud_h, :].copy()
-        cv2.rectangle(hud_bar, (0, 0), (w, hud_h), (20, 20, 20), -1)
-        canvas[:hud_h, :] = cv2.addWeighted(canvas[:hud_h, :], 0.25, hud_bar, 0.75, 0)
+        cv2.rectangle(hud_bar, (0, 0), (w, hud_h), (14, 14, 18), -1)
+        canvas[:hud_h, :] = cv2.addWeighted(canvas[:hud_h, :], 0.16, hud_bar, 0.84, 0)
         cv2.putText(canvas, title, (14, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
         cv2.putText(canvas, subtitle, (14, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.41, subtitle_color, 1, cv2.LINE_AA)
 
@@ -728,29 +787,27 @@ class ProjectorApp:
 
         return canvas
 
-    def render_floor_projection_with_dots(
+    def _normalize_floor_entries(
         self,
-        frame_bgr: Optional[np.ndarray] = None,
-        detections: Optional[List[PersonDetection]] = None,
-        frame_idx: int = 1,
-        streams_data: Optional[Sequence[Tuple[CameraStream, Optional[np.ndarray], List[PersonDetection], int]]] = None
-    ) -> np.ndarray:
-        """
-        WINDOW 2: 2D Floor Plan WITH uniform human location dots across all active folders,
-        and OPTIONALLY warped camera video projection blended across all calibrated camera quads.
-        """
-        canvas = self.floor_img_disp.copy()
-
+        frame_bgr: Optional[np.ndarray],
+        detections: Optional[List[PersonDetection]],
+        frame_idx: int,
+        streams_data: Optional[Sequence[Tuple[CameraStream, Optional[np.ndarray], List[PersonDetection], int]]],
+    ) -> List[Tuple[CameraStream, Optional[np.ndarray], List[PersonDetection], int]]:
         if streams_data is not None:
-            entries = list(streams_data)
-        elif frame_bgr is not None or detections is not None:
-            entries = [(self.active_stream, frame_bgr, detections or [], frame_idx)]
-        else:
-            entries = [(st, st.last_frame, st.last_detections, st.last_frame_idx) for st in self.streams]
+            return list(streams_data)
+        if frame_bgr is not None or detections is not None:
+            return [(self.active_stream, frame_bgr, detections or [], frame_idx)]
+        return [(st, st.last_frame, st.last_detections, st.last_frame_idx) for st in self.streams]
 
+    def _render_themed_floor_base(
+        self,
+        entries: Sequence[Tuple[CameraStream, Optional[np.ndarray], List[PersonDetection], int]],
+    ) -> np.ndarray:
+        """Builds themed Window 2/4 base canvas with optional warped camera video and FOV outlines."""
+        canvas = self.floor_img_disp.copy()
         is_multi = len(entries) > 1
 
-        # 1. Warp and blend camera views ONLY when show_video is explicitly enabled
         if self.show_video:
             if len(entries) == 1:
                 st, cam_f, _, _ = entries[0]
@@ -795,20 +852,175 @@ class ProjectorApp:
                         canvas, 1.0 - self.alpha, avg_warped, self.alpha, 0
                     )[union_mask]
 
-        # Optional camera FOV boundaries ('o')
         if self.show_overlay:
             for st, _, _, _ in entries:
                 self._draw_fov_overlay(
                     canvas, st, draw_arrow=False, draw_tint=False,
                     is_focused=(st is self.active_stream), show_label=is_multi
                 )
+        return canvas
 
-        # 2. Project and render uniform high-contrast person dots across ALL running cameras
+    def _draw_theme_toggle_btn(self, canvas: np.ndarray):
+        """Draws the interactive [ Light | Dark ] theme toggle pill in the top-right HUD."""
+        bx1, by1, bx2, by2 = self.theme_btn_rect
+        cv2.rectangle(canvas, (bx1, by1), (bx2, by2), (40, 40, 40), -1)
+        cv2.rectangle(canvas, (bx1, by1), (bx2, by2), (90, 90, 90), 1, cv2.LINE_AA)
+        mid_x = (bx1 + bx2) // 2
+
+        if self.theme == "light":
+            cv2.rectangle(canvas, (bx1 + 1, by1 + 1), (mid_x, by2 - 1), (230, 230, 230), -1)
+            cv2.putText(canvas, "Light", (bx1 + 12, by1 + 19), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (15, 15, 15), 1, cv2.LINE_AA)
+            cv2.putText(canvas, "Dark", (mid_x + 14, by1 + 19), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (160, 160, 160), 1, cv2.LINE_AA)
+        else:
+            cv2.rectangle(canvas, (mid_x, by1 + 1), (bx2 - 1, by2 - 1), (0, 165, 255), -1)
+            cv2.putText(canvas, "Light", (bx1 + 12, by1 + 19), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (160, 160, 160), 1, cv2.LINE_AA)
+            cv2.putText(canvas, "Dark", (mid_x + 14, by1 + 19), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (15, 15, 15), 1, cv2.LINE_AA)
+
+    def _collect_world_observations_m(
+        self,
+        entries: Sequence[Tuple[CameraStream, Optional[np.ndarray], List[PersonDetection], int]],
+    ) -> List[Tuple[int, float, float]]:
+        """Projects detections from all active streams into shared Design 4 world meters."""
+        obs: List[Tuple[int, float, float]] = []
+        for s_idx, (st, _, cam_dets, _) in enumerate(entries):
+            if not cam_dets or not st.projector.is_calibrated:
+                continue
+            proj = st.projector
+            calib_fw = float(proj.floor_shape[1]) if proj.floor_shape else float(self.floor_w)
+            calib_fh = float(proj.floor_shape[0]) if proj.floor_shape else float(self.floor_h)
+            mapped = proj.project_points([det.feet_point for det in cam_dets])
+            for (xf, yf) in mapped:
+                xm, ym = floor_px_to_meters(xf, yf, calib_floor_w=calib_fw, calib_floor_h=calib_fh)
+                obs.append((s_idx, xm, ym))
+        return obs
+
+    def _draw_cluster_overlay(
+        self,
+        canvas: np.ndarray,
+        analytics: CrowdFrameAnalytics,
+        cluster_colors: Optional[Dict[int, Tuple[int, int, int]]] = None,
+    ):
+        """Draws translucent convex-hull / zone rings and compact risk dots (optional stats badges)."""
+        placed_badges: List[Tuple[int, int, int, int]] = []
+        severity_rank = {"SAFE": 0, "MODERATE": 1, "HIGH": 2, "CRITICAL": 3}
+        ordered_clusters = sorted(
+            analytics.clusters, key=lambda c: (severity_rank.get(c.risk_level, 0), c.count)
+        )
+
+        # 1. Translucent cluster hull / zone overlays underneath dots (higher risk drawn last)
+        for cluster in ordered_clusters:
+            color = (cluster_colors or {}).get(
+                cluster.cluster_id, RISK_COLORS_BGR.get(cluster.risk_level, RISK_COLORS_BGR["SAFE"])
+            )
+            cx_px, cy_px = meters_to_disp_px(
+                cluster.centroid_m[0], cluster.centroid_m[1], self.disp_floor_w, self.disp_floor_h
+            )
+
+            pts_disp = np.array(
+                [meters_to_disp_px(xm, ym, self.disp_floor_w, self.disp_floor_h) for xm, ym in cluster.points_m],
+                dtype=np.int32,
+            )
+            hull_disp = np.array(
+                [meters_to_disp_px(xm, ym, self.disp_floor_w, self.disp_floor_h) for xm, ym in cluster.hull_pts_m],
+                dtype=np.float32,
+            )
+
+            drew_hull = False
+            if len(hull_disp) >= 3:
+                hull_area = float(cv2.contourArea(hull_disp))
+                if hull_area >= 90.0:
+                    center = np.mean(hull_disp, axis=0)
+                    vecs = hull_disp - center
+                    norms = np.maximum(np.hypot(vecs[:, 0], vecs[:, 1]), 1e-3)
+                    expanded = np.round(hull_disp + (vecs / norms[:, None]) * 14.0).astype(np.int32)
+                    overlay = canvas.copy()
+                    cv2.fillPoly(overlay, [expanded], color)
+                    cv2.addWeighted(overlay, 0.22, canvas, 0.78, 0, canvas)
+                    cv2.polylines(canvas, [expanded], True, (15, 15, 20), 4, cv2.LINE_AA)
+                    cv2.polylines(canvas, [expanded], True, color, 2, cv2.LINE_AA)
+                    drew_hull = True
+
+            if not drew_hull:
+                rad = int(max(18.0, float(np.max(np.hypot(pts_disp[:, 0] - cx_px, pts_disp[:, 1] - cy_px))) + 14.0))
+                overlay = canvas.copy()
+                cv2.circle(overlay, (cx_px, cy_px), rad, color, -1, cv2.LINE_AA)
+                cv2.addWeighted(overlay, 0.22, canvas, 0.78, 0, canvas)
+                cv2.circle(canvas, (cx_px, cy_px), rad, (15, 15, 20), 3, cv2.LINE_AA)
+                cv2.circle(canvas, (cx_px, cy_px), rad, color, 2, cv2.LINE_AA)
+
+        # 2. Render isolated unclustered points calmly + clustered points in their cluster risk tier
+        for xm, ym in analytics.noise_points_m:
+            dx, dy = meters_to_disp_px(xm, ym, self.disp_floor_w, self.disp_floor_h)
+            if 0 <= dx < self.disp_floor_w and 0 <= dy < self.disp_floor_h:
+                draw_risk_person_dot(canvas, dx, dy, RISK_COLORS_BGR["SAFE"], radius=4)
+
+        for cluster in ordered_clusters:
+            color = (cluster_colors or {}).get(
+                cluster.cluster_id, RISK_COLORS_BGR.get(cluster.risk_level, RISK_COLORS_BGR["SAFE"])
+            )
+            for xm, ym in cluster.points_m:
+                dx, dy = meters_to_disp_px(xm, ym, self.disp_floor_w, self.disp_floor_h)
+                if 0 <= dx < self.disp_floor_w and 0 <= dy < self.disp_floor_h:
+                    draw_risk_person_dot(canvas, dx, dy, color, radius=5)
+
+        if not self.show_cluster_badges:
+            return
+
+        # 3. Optional floating stats badges anchored near each cluster without overlap
+        for cluster in ordered_clusters:
+            color = (cluster_colors or {}).get(
+                cluster.cluster_id, RISK_COLORS_BGR.get(cluster.risk_level, RISK_COLORS_BGR["SAFE"])
+            )
+            cx_px, cy_px = meters_to_disp_px(
+                cluster.centroid_m[0], cluster.centroid_m[1], self.disp_floor_w, self.disp_floor_h
+            )
+            pts_disp = [
+                meters_to_disp_px(xm, ym, self.disp_floor_w, self.disp_floor_h) for xm, ym in cluster.points_m
+            ]
+            top_y = min(p[1] for p in pts_disp) if pts_disp else cy_px
+
+            tag = f" [{cluster.risk_level}]" if cluster.risk_level != "SAFE" else ""
+            txt = f"{cluster.count} pax | {cluster.local_density_pm2:.1f} p/m2 | {cluster.mean_nn_dist_m:.2f}m{tag}"
+            (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.37, 1)
+            bw, bh = tw + 10, th + 8
+            bx1 = int(np.clip(cx_px - bw // 2, 6, self.disp_floor_w - bw - 6))
+            by1 = int(np.clip(top_y - bh - 16, 48, self.disp_floor_h - bh - 28))
+
+            # Stagger vertically if badge collides with an existing cluster badge
+            for (px1, py1, px2, py2) in placed_badges:
+                if not (bx1 + bw < px1 or bx1 > px2 or by1 + bh < py1 or by1 > py2):
+                    alt_y = py2 + 4
+                    if alt_y + bh <= self.disp_floor_h - 28:
+                        by1 = alt_y
+                    else:
+                        by1 = max(48, py1 - bh - 4)
+
+            placed_badges.append((bx1, by1, bx1 + bw, by1 + bh))
+            cv2.rectangle(canvas, (bx1, by1), (bx1 + bw, by1 + bh), (18, 18, 24), -1)
+            cv2.rectangle(canvas, (bx1, by1), (bx1 + bw, by1 + bh), color, 1, cv2.LINE_AA)
+            cv2.putText(canvas, txt, (bx1 + 5, by1 + bh - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.37, (240, 240, 245), 1, cv2.LINE_AA)
+
+    def render_floor_projection_with_dots(
+        self,
+        frame_bgr: Optional[np.ndarray] = None,
+        detections: Optional[List[PersonDetection]] = None,
+        frame_idx: int = 1,
+        streams_data: Optional[Sequence[Tuple[CameraStream, Optional[np.ndarray], List[PersonDetection], int]]] = None
+    ) -> np.ndarray:
+        """
+        WINDOW 2: 2D Floor Plan WITH uniform human location dots across all active folders,
+        and OPTIONALLY warped camera video projection blended across all calibrated camera quads.
+        """
+        entries = self._normalize_floor_entries(frame_bgr, detections, frame_idx, streams_data)
+        is_multi = len(entries) > 1
+        canvas = self._render_themed_floor_base(entries)
+
+        # Project and render uniform high-contrast person dots across ALL running cameras
         projected_count = 0
         for st, _, cam_dets, _ in entries:
             projected_count += self._project_and_draw_stream_dots(canvas, st, cam_dets)
 
-        # 3. Top HUD Banner with Theme Toggle Button
+        # Top HUD Banner with Theme Toggle Button
         if self.show_hud:
             theme_name = "Tactical Dark" if self.theme == "dark" else "Light CAD"
             vid_str = "ON" if self.show_video else "OFF"
@@ -819,24 +1031,72 @@ class ProjectorApp:
                 title = f"2. PROJECTION + DOTS | [{entries[0][0].name}]"
                 sub = f"Frame: {frame_idx:03d} | Persons: {projected_count} | Theme: {theme_name} ('t') | Video: {vid_str} ('v')"
             self._draw_hud_bar(canvas, title, sub, (0, 255, 120))
-
-            # Draw interactive Theme Toggle Button [ Light | Dark ]
-            bx1, by1, bx2, by2 = self.theme_btn_rect
-            cv2.rectangle(canvas, (bx1, by1), (bx2, by2), (40, 40, 40), -1)
-            cv2.rectangle(canvas, (bx1, by1), (bx2, by2), (90, 90, 90), 1, cv2.LINE_AA)
-            mid_x = (bx1 + bx2) // 2
-
-            if self.theme == "light":
-                cv2.rectangle(canvas, (bx1 + 1, by1 + 1), (mid_x, by2 - 1), (230, 230, 230), -1)
-                cv2.putText(canvas, "Light", (bx1 + 12, by1 + 19), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (15, 15, 15), 1, cv2.LINE_AA)
-                cv2.putText(canvas, "Dark", (mid_x + 14, by1 + 19), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (160, 160, 160), 1, cv2.LINE_AA)
-            else:
-                cv2.rectangle(canvas, (mid_x, by1 + 1), (bx2 - 1, by2 - 1), (0, 165, 255), -1)
-                cv2.putText(canvas, "Light", (bx1 + 12, by1 + 19), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (160, 160, 160), 1, cv2.LINE_AA)
-                cv2.putText(canvas, "Dark", (mid_x + 14, by1 + 19), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (15, 15, 15), 1, cv2.LINE_AA)
+            self._draw_theme_toggle_btn(canvas)
 
         if self.status_toast and (time.time() - self.toast_time < 2.5):
             cv2.putText(canvas, self.status_toast, (16, self.disp_floor_h - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 120), 1, cv2.LINE_AA)
+
+        return canvas
+
+    def render_floor_analytics(
+        self,
+        frame_bgr: Optional[np.ndarray] = None,
+        detections: Optional[List[PersonDetection]] = None,
+        frame_idx: int = 1,
+        streams_data: Optional[Sequence[Tuple[CameraStream, Optional[np.ndarray], List[PersonDetection], int]]] = None,
+    ) -> np.ndarray:
+        """
+        WINDOW 4 (Copy of Window 2): Ground-plane multi-camera fusion, meter-space DBSCAN
+        clustering, Fruin LoS risk coloring, convex-hull zone overlays, and metrics badges.
+        """
+        entries = self._normalize_floor_entries(frame_bgr, detections, frame_idx, streams_data)
+        is_multi = len(entries) > 1
+        canvas = self._render_themed_floor_base(entries)
+
+        observations_m = self._collect_world_observations_m(entries)
+        analytics = analyze_crowd_clusters(
+            observations_m,
+            merge_radius_m=self.cluster_merge_radius_m,
+            eps_m=self.cluster_eps_m,
+            min_samples=self.cluster_min_samples,
+            min_risk_count=self.cluster_min_risk_count,
+        )
+        cluster_colors = self._analytics_smoother.smooth(analytics)
+        self.last_analytics = analytics
+
+        self._draw_cluster_overlay(canvas, analytics, cluster_colors=cluster_colors)
+
+        if self.show_hud:
+            hud_risk_colors = {
+                "SAFE": (110, 235, 100),
+                "MODERATE": (0, 225, 255),
+                "HIGH": (40, 165, 255),
+                "CRITICAL": (95, 105, 255),
+            }
+            risk_col = hud_risk_colors.get(analytics.overall_risk, (0, 255, 120))
+            cam_tag = f"MULTI-CAM ({len(entries)})" if is_multi else f"[{entries[0][0].name}]"
+            title = f"4. CROWD ANALYTICS (WIN2 COPY) | {cam_tag}"
+            dedup_note = f" (-{analytics.dedup_merged_count} dup)" if analytics.dedup_merged_count > 0 else ""
+            sub = (
+                f"Fused: {analytics.fused_count}{dedup_note} | Clusters: {len(analytics.clusters)} | "
+                f"Risk: {analytics.overall_risk} | Peak: {analytics.peak_density_pm2:.2f} p/m2"
+            )
+            self._draw_hud_bar(canvas, title, sub, risk_col)
+            self._draw_theme_toggle_btn(canvas)
+
+            # Bottom compact Fruin Level-of-Service legend
+            ly = self.disp_floor_h - 24
+            cv2.rectangle(canvas, (8, ly), (402, self.disp_floor_h - 4), (18, 18, 22), -1)
+            cv2.rectangle(canvas, (8, ly), (402, self.disp_floor_h - 4), (65, 65, 80), 1, cv2.LINE_AA)
+            legend_items = [
+                ("SAFE <1.0", RISK_COLORS_BGR["SAFE"], 18),
+                ("MOD >=1.0", RISK_COLORS_BGR["MODERATE"], 110),
+                ("HIGH >=2.5", RISK_COLORS_BGR["HIGH"], 204),
+                ("CRIT >=4.0", RISK_COLORS_BGR["CRITICAL"], 302),
+            ]
+            for label, col, lx in legend_items:
+                cv2.circle(canvas, (lx, ly + 10), 4, col, -1, cv2.LINE_AA)
+                cv2.putText(canvas, label, (lx + 8, ly + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.33, (230, 230, 235), 1, cv2.LINE_AA)
 
         return canvas
 
@@ -990,10 +1250,12 @@ class ProjectorApp:
         print("   Window 1 : 2D Floor Plan (Base CAD + Optional FOV Overlay/Dots)")
         print("   Window 2 : 2D Floor Plan + Combined Projection + Uniform Human Dots")
         print("   Window 3 : Camera Video Feed(s) + Detections" + (" (Tiled Grid)" if self.multi_cam_mode else ""))
+        print("   Window 4 : Crowd Analytics (Window 2 Copy: DBSCAN Clusters & Fruin Risk)")
         print(" Controls:")
-        print("   't'       : Toggle Window 2 Theme (Light CAD vs Tactical Dark)")
-        print("   'v'       : Toggle Window 2 Video Overlay (Warped Camera Feed ON/OFF)")
+        print("   't'       : Toggle Window 2 & 4 Theme (Light CAD vs Tactical Dark)")
+        print("   'v'       : Toggle Window 2 & 4 Video Overlay (Warped Camera Feed ON/OFF)")
         print("   'o'       : Toggle Camera Boundary Outline & Arrow (Clean / Clear view)")
+        print("   'a'       : Toggle Window 4 Crowd Density & Risk Analytics")
         print("   'c'       : Calibrate focused camera in Calibration Studio")
         if self.multi_cam_mode:
             print("   Click/'1-9': Focus a camera tile in Window 3")
@@ -1026,12 +1288,19 @@ class ProjectorApp:
                 floor_no_proj_canvas = self.render_floor_no_projection(active_fidx, streams_data=streams_data)
                 floor_dots_canvas = self.render_floor_projection_with_dots(frame_idx=active_fidx, streams_data=streams_data)
                 cam_window_canvas = self.render_camera_grid(streams_data, fps_actual)
+                floor_analytics_canvas = (
+                    self.render_floor_analytics(frame_idx=active_fidx, streams_data=streams_data)
+                    if self.show_analytics
+                    else None
+                )
 
                 if not self.headless:
                     try:
                         cv2.imshow(self.win_floor_proj, floor_no_proj_canvas)
                         cv2.imshow(self.win_floor_dots, floor_dots_canvas)
                         cv2.imshow(self.win_cam_video, cam_window_canvas)
+                        if self.show_analytics and floor_analytics_canvas is not None:
+                            cv2.imshow(self.win_floor_analytics, floor_analytics_canvas)
                     except cv2.error:
                         print("\n[Projector] Window closed by operator.")
                         break
@@ -1042,6 +1311,8 @@ class ProjectorApp:
                             cv2.setMouseCallback(self.win_floor_proj, self._on_floor_mouse_event, "win1")
                             cv2.setMouseCallback(self.win_floor_dots, self._on_floor_mouse_event, "win2")
                             cv2.setMouseCallback(self.win_cam_video, self._on_cam_mouse_event, "win3")
+                            if self.show_analytics:
+                                cv2.setMouseCallback(self.win_floor_analytics, self._on_floor_mouse_event, "win4")
                             callbacks_registered = True
                         except Exception:
                             pass
@@ -1082,6 +1353,10 @@ class ProjectorApp:
                         self.toggle_video_overlay()
                     elif key == ord('o'):
                         self.toggle_overlay()
+                    elif key == ord('a'):
+                        self.toggle_analytics()
+                        if self.show_analytics and not self.headless:
+                            callbacks_registered = False
                     elif key == ord('g'):
                         self.toggle_win3_grid()
                     elif key == ord('s'):
@@ -1155,7 +1430,13 @@ def main():
         headless=args.headless,
         theme=args.theme,
         overlay=args.overlay,
-        show_video=args.show_video
+        show_video=args.show_video,
+        show_analytics=not args.no_analytics,
+        show_cluster_badges=args.show_badges,
+        cluster_eps_m=args.eps_m,
+        cluster_min_samples=args.min_samples,
+        cluster_merge_radius_m=args.merge_radius_m,
+        cluster_min_risk_count=args.min_risk_count,
     )
     app.run(max_frames=args.max_frames)
 

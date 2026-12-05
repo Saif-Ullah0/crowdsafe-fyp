@@ -972,6 +972,166 @@ def test_generate_sim_dataset_and_window2_projection():
         assert not np.array_equal(w2_dark, w2_light_vid)
 
 
+def test_ground_plane_fusion_dedup_and_dbscan_fruin_risk():
+    """Verify world-meter coordinate roundtrip, cross-camera deduplication, DBSCAN clustering, and Fruin LoS risk tiers."""
+    from core.crowd_analytics import (
+        analyze_crowd_clusters,
+        disp_px_to_meters,
+        meters_to_disp_px,
+    )
+
+    # 1. Coordinate roundtrip (meters -> 680x680 display -> meters)
+    dx, dy = meters_to_disp_px(19.0, 28.0, 680, 680)
+    xm, ym = disp_px_to_meters(dx, dy, 680, 680)
+    assert pytest.approx(xm, abs=0.12) == 19.0
+    assert pytest.approx(ym, abs=0.12) == 28.0
+
+    # 2. Cross-camera dedup merges overlapping cameras (<= 0.55m) while preserving dense same-camera crowds
+    obs = []
+    # Cluster A (West arm, 3 tight friends < 4 count guard -> must stay SAFE)
+    for pt in [(6.0, 18.0), (6.5, 18.0), (6.25, 18.45)]:
+        obs.append((0, pt[0], pt[1]))
+
+    # Cluster B (Center rotary, 4 people seen twice by Cam 0 & Cam 1 within 0.25m -> fuses to 4 well-spaced)
+    safe_quad = [(15.2, 22.8), (16.8, 22.8), (15.2, 21.2), (16.8, 21.2)]
+    for x, y in safe_quad:
+        obs.append((0, x, y))
+        obs.append((1, x + 0.15, y - 0.10))
+
+    # Cluster C (South arm, 6 people at ~1.05m spacing -> MODERATE)
+    mod_pts = [(17.5, 7.0), (18.6, 7.0), (19.7, 7.0), (17.5, 8.1), (18.6, 8.1), (19.7, 8.1)]
+    for x, y in mod_pts:
+        obs.append((2, x, y))
+
+    # Cluster D (East arm, 6 people at ~0.72m spacing -> HIGH)
+    high_pts = [(29.0, 18.0), (29.72, 18.0), (30.44, 18.0), (29.0, 18.72), (29.72, 18.72), (30.44, 18.72)]
+    for x, y in high_pts:
+        obs.append((3, x, y))
+
+    # Cluster E (North turnstile bottleneck, 9 people from SAME camera packed ~0.48m apart -> CRITICAL, zero collapse!)
+    crit_pts = [
+        (18.0 + col * 0.48, 32.0 + row * 0.48)
+        for row in range(3)
+        for col in range(3)
+    ]
+    for x, y in crit_pts:
+        obs.append((1, x, y))
+
+    res = analyze_crowd_clusters(obs, merge_radius_m=0.55, eps_m=2.0, min_samples=3, min_risk_count=4)
+    assert res.raw_count == len(obs)
+    assert res.dedup_merged_count == 4
+    assert res.fused_count == len(obs) - 4
+    assert res.overall_risk == "CRITICAL"
+
+    risks = sorted(c.risk_level for c in res.clusters)
+    assert risks.count("SAFE") >= 2
+    assert "MODERATE" in risks
+    assert "HIGH" in risks
+    assert "CRITICAL" in risks
+
+    # Check Part 2 routing export schema
+    routing = res.to_routing_clusters()
+    assert len(routing) == len(res.clusters)
+    for item in routing:
+        assert set(item.keys()) == {
+            "cluster_id",
+            "centroid_m",
+            "count",
+            "mean_nn_dist_m",
+            "min_pair_dist_m",
+            "convex_hull_area_m2",
+            "local_density_pm2",
+            "risk_level",
+        }
+
+
+def test_window4_analytics_copy_and_bottleneck_surge():
+    """Verify Window 4 (Window 2 copy) renders clusters & elevated risk levels on bottleneck surge datasets."""
+    from generate_sim_dataset import generate_simulation_dataset
+    from projector_app import ProjectorApp
+    import cv2
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        surge_dir = Path(tmp_dir) / "sim_surge"
+        summary = generate_simulation_dataset(
+            output_dir=surge_dir,
+            num_frames=8,
+            num_agents=68,
+            fps=15.0,
+            min_separation_m=0.52,
+            warmup_frames=360,
+            seed=77,
+            scenario="surge",
+        )
+        assert summary["scenario"] == "surge"
+        assert summary["strictly_inside_plus_pathway"] is True
+        assert summary["observed_min_pairwise_dist_m"] < 0.95
+
+        app = ProjectorApp(source_dir=surge_dir, headless=True, theme="dark")
+        assert app.show_analytics is True
+        assert app.show_cluster_badges is False
+        streams_data = app._step_streams()
+
+        # Window 2 remains clean uniform dots; Window 4 renders color-only crowd analytics copy
+        win2 = app.render_floor_projection_with_dots(frame_idx=1, streams_data=streams_data)
+        win4_dark = app.render_floor_analytics(frame_idx=1, streams_data=streams_data)
+        assert win2.shape == (680, 680, 3)
+        assert win4_dark.shape == (680, 680, 3)
+        assert not np.array_equal(win2, win4_dark)
+        assert app.last_analytics is not None
+        assert len(app.last_analytics.clusters) >= 1
+        assert app.last_analytics.overall_risk in ("MODERATE", "HIGH", "CRITICAL")
+
+        # Clicking Theme button on Window 4 ("win4") switches theme identically to Window 2
+        bx = (app.theme_btn_rect[0] + app.theme_btn_rect[2]) // 2
+        by = (app.theme_btn_rect[1] + app.theme_btn_rect[3]) // 2
+        app._on_floor_mouse_event(cv2.EVENT_LBUTTONDOWN, bx, by, 0, "win4")
+        assert app.theme == "light"
+        win4_light = app.render_floor_analytics(frame_idx=1, streams_data=streams_data)
+        assert not np.array_equal(win4_dark, win4_light)
+
+        # Toggle Window 4 analytics cleanly via 'a' handler
+        app.toggle_analytics()
+        assert app.show_analytics is False
+
+
+def test_temporal_risk_smoother_prevents_abrupt_flashes():
+    """Verify TemporalRiskSmoother damps 1-frame risk/color spikes smoothly instead of flashing abruptly."""
+    from core.crowd_analytics import RISK_COLORS_BGR, TemporalRiskSmoother, analyze_crowd_clusters
+
+    smoother = TemporalRiskSmoother(score_alpha=0.28, color_alpha=0.25)
+
+    # Frame 1..3: SAFE loose cluster (6 people ~1.75m apart)
+    safe_obs = [
+        (0, 18.0 + col * 1.75, 10.0 + row * 1.75)
+        for row in range(2)
+        for col in range(3)
+    ]
+    for _ in range(3):
+        a_safe = analyze_crowd_clusters(safe_obs, eps_m=2.2, min_samples=3, min_risk_count=4)
+        cols_safe = smoother.smooth(a_safe)
+        assert a_safe.overall_risk == "SAFE"
+        assert cols_safe[0] == RISK_COLORS_BGR["SAFE"]
+
+    # Frame 4: Sudden 1-frame CRITICAL compression at same centroid -> must smooth rather than jump straight to CRITICAL
+    crit_obs = [
+        (0, 19.2 + col * 0.48, 10.6 + row * 0.48)
+        for row in range(3)
+        for col in range(3)
+    ]
+    a_spike = analyze_crowd_clusters(crit_obs, eps_m=2.2, min_samples=3, min_risk_count=4)
+    cols_spike = smoother.smooth(a_spike)
+    assert a_spike.overall_risk != "CRITICAL"
+    assert cols_spike[0] != RISK_COLORS_BGR["CRITICAL"]
+
+    # Sustained CRITICAL across several frames gradually converges smoothly to CRITICAL red
+    for _ in range(12):
+        a_sust = analyze_crowd_clusters(crit_obs, eps_m=2.2, min_samples=3, min_risk_count=4)
+        smoother.smooth(a_sust)
+    assert a_sust.overall_risk == "CRITICAL"
+
+
+
 
 
 
